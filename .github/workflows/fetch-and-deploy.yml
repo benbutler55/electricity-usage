@@ -13,26 +13,36 @@ concurrency:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
-  actions: write # needed by the keepalive step
 
 jobs:
-  build-and-deploy:
+  keepalive:
+    # Isolated job: only this job holds actions: write, and it runs no
+    # checkout or dependency installs.
+    if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-
+    permissions:
+      actions: write
     steps:
-      - name: Keepalive (prevent scheduled-workflow auto-disable)
-        if: github.event_name == 'schedule'
+      - name: Re-enable workflow (prevent scheduled-workflow auto-disable)
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/fetch-and-deploy.yml/enable"
 
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+
+    steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v6
