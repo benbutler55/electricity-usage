@@ -1,6 +1,7 @@
 import { StatusBar } from '../components/header/StatusBar'
 import { Shell } from '../components/layout/Shell'
 import { SectionGrid } from '../components/layout/SectionGrid'
+import { ErrorBoundary } from '../components/ErrorBoundary'
 import { TodaySummaryCard } from '../components/cards/TodaySummaryCard'
 import { CostAnalysisCard } from '../components/cards/CostAnalysisCard'
 import { MonthlySummaryCard } from '../components/cards/MonthlySummaryCard'
@@ -14,36 +15,56 @@ import { TariffComparisonPanel } from '../components/tariffs/TariffComparisonPan
 export default function Dashboard() {
   return (
     <>
-      <StatusBar />
+      <ErrorBoundary compact title="Status Bar">
+        <StatusBar />
+      </ErrorBoundary>
       <Shell>
         <div className="mt-6">
-          <TodaySummaryCard />
+          <ErrorBoundary compact title="Today Summary">
+            <TodaySummaryCard />
+          </ErrorBoundary>
         </div>
 
         <SectionGrid cols={2}>
-          <AgileLineChart />
-          <ConsumptionOverlay />
+          <ErrorBoundary compact title="Agile Prices">
+            <AgileLineChart />
+          </ErrorBoundary>
+          <ErrorBoundary compact title="Consumption vs Price">
+            <ConsumptionOverlay />
+          </ErrorBoundary>
         </SectionGrid>
 
         <SectionGrid cols={1}>
-          <TariffComparisonPanel />
+          <ErrorBoundary compact title="Tariff Comparison">
+            <TariffComparisonPanel />
+          </ErrorBoundary>
         </SectionGrid>
 
         <SectionGrid cols={2}>
-          <DailyCostBarChart />
-          <CostAnalysisCard />
+          <ErrorBoundary compact title="Daily Cost">
+            <DailyCostBarChart />
+          </ErrorBoundary>
+          <ErrorBoundary compact title="Cost Analysis">
+            <CostAnalysisCard />
+          </ErrorBoundary>
         </SectionGrid>
 
         <SectionGrid cols={1}>
-          <HeatmapGrid />
+          <ErrorBoundary compact title="Price by Time of Day">
+            <HeatmapGrid />
+          </ErrorBoundary>
         </SectionGrid>
 
         <SectionGrid cols={1}>
-          <BatteryOptimiser />
+          <ErrorBoundary compact title="Battery Optimiser">
+            <BatteryOptimiser />
+          </ErrorBoundary>
         </SectionGrid>
 
         <SectionGrid cols={1}>
-          <MonthlySummaryCard />
+          <ErrorBoundary compact title="Monthly Summary">
+            <MonthlySummaryCard />
+          </ErrorBoundary>
         </SectionGrid>
       </Shell>
     </>
