@@ -15,7 +15,6 @@
     "@tailwindcss/vite": "^4.2.2",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
-    "@types/recharts": "^1.8.29",
     "@vitejs/plugin-react": "^6.0.1",
     "eslint": "^10.2.1",
     "globals": "^17.5.0",

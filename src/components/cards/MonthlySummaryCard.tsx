@@ -12,9 +12,11 @@ export function MonthlySummaryCard() {
   if (error || !data) return <ErrorBanner />
 
   const { current, previous } = data
-  const delta = current.cost_pence - previous.cost_pence
-  const deltaSign = delta >= 0 ? '+' : ''
-  const deltaClass = delta > 0 ? 'text-red-400' : 'text-green-400'
+  const hasPrevious = previous.days_complete > 0 || previous.cost_pence > 0
+  const projectedDelta = current.projected_cost_pence - previous.projected_cost_pence
+  const dailyDelta = current.avg_daily_cost_pence - previous.avg_daily_cost_pence
+  const deltaSign = projectedDelta >= 0 ? '+' : ''
+  const deltaClass = projectedDelta > 0 ? 'text-red-400' : 'text-green-400'
 
   return (
     <div className="bg-slate-800 rounded-xl p-5 border border-slate-700">
@@ -25,7 +27,7 @@ export function MonthlySummaryCard() {
         {current.days_complete} of {current.days_in_month} days complete
       </p>
 
-      <div className="grid grid-cols-3 gap-4 mb-4">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
         <StatTile
           label="Spent so far"
           value={penceToPounds(current.cost_pence)}
@@ -34,7 +36,7 @@ export function MonthlySummaryCard() {
         <StatTile
           label="Projected total"
           value={penceToPounds(current.projected_cost_pence)}
-          sub="based on daily avg, incl. SC"
+          sub={`avg ${penceToPounds(current.avg_daily_cost_pence)}/day incl. SC`}
         />
         <StatTile
           label="Total usage"
@@ -42,15 +44,19 @@ export function MonthlySummaryCard() {
         />
       </div>
 
-      <div className="border-t border-slate-700 pt-3 flex items-center gap-3">
-        <span className="text-xs text-slate-500">vs {formatMonthLabel(previous.month)}:</span>
-        <span className={`text-sm font-semibold ${deltaClass}`}>
-          {deltaSign}{penceToPounds(Math.abs(delta))}
-        </span>
-        <span className="text-xs text-slate-500">
-          (avg {penceToPounds(previous.avg_daily_cost_pence)}/day)
-        </span>
-      </div>
+      {hasPrevious && (
+        <div className="border-t border-slate-700 pt-3 flex items-center gap-3 flex-wrap">
+          <span className="text-xs text-slate-500">
+            Projected vs {formatMonthLabel(previous.month)} ({penceToPounds(previous.projected_cost_pence)}):
+          </span>
+          <span className={`text-sm font-semibold tabular-nums ${deltaClass}`}>
+            {deltaSign}{penceToPounds(projectedDelta)}
+          </span>
+          <span className="text-xs text-slate-500">
+            (daily avg {penceToPounds(previous.avg_daily_cost_pence)}/day · {dailyDelta >= 0 ? '+' : ''}{penceToPounds(dailyDelta)}/day)
+          </span>
+        </div>
+      )}
     </div>
   )
 }

@@ -2,6 +2,7 @@
 
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -188,3 +189,82 @@ def test_main_exits_75_when_critical_prices_fail(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as exc:
         fd.main()
     assert exc.value.code == fd.EXIT_FETCH_BLOCKED
+
+
+def test_expected_slots_handles_uk_dst_transitions():
+    assert fd._expected_slots_for_london_date("2026-03-29") == 46  # spring forward
+    assert fd._expected_slots_for_london_date("2026-10-25") == 50  # autumn back
+    assert fd._expected_slots_for_london_date("2026-12-30") == 48  # normal day
+
+
+def test_build_daily_marks_46_slot_dst_spring_day_complete():
+    start = datetime(2026, 3, 29, 0, 0, tzinfo=timezone.utc)
+    slots = []
+    prices = {}
+    for i in range(46):
+        ts = (start + timedelta(minutes=30 * i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        slots.append({"interval_start": ts, "consumption": 0.5})
+        prices[ts] = 20.0
+    days = fd.build_daily(slots, prices)
+    assert len(days) == 1
+    assert days[0]["date"] == "2026-03-29"
+    assert days[0]["slot_count"] == 46
+    assert days[0]["complete"] is True
+    assert days[0]["cost_pence"] == pytest.approx(46 * 0.5 * 20.0)
+
+
+def test_build_monthly_excludes_partial_day_from_daily_average_and_prorates_sc():
+    days = [
+        {
+            "date": "2026-11-01",
+            "cost_pence": 200.0,
+            "kwh": 10.0,
+            "slot_count": 48,
+            "complete": True,
+        },
+        {
+            "date": "2026-11-02",
+            "cost_pence": 200.0,
+            "kwh": 10.0,
+            "slot_count": 48,
+            "complete": True,
+        },
+        # Current month: 2 complete days at 100p unit cost + 1 half-complete day (24 slots = 50p)
+        {
+            "date": "2026-12-01",
+            "cost_pence": 100.0,
+            "kwh": 5.0,
+            "slot_count": 48,
+            "complete": True,
+        },
+        {
+            "date": "2026-12-02",
+            "cost_pence": 100.0,
+            "kwh": 5.0,
+            "slot_count": 48,
+            "complete": True,
+        },
+        {
+            "date": "2026-12-03",
+            "cost_pence": 50.0,
+            "kwh": 2.5,
+            "slot_count": 24,
+            "complete": False,
+        },
+    ]
+    now_local = datetime(2026, 12, 3, 12, 0, tzinfo=fd.LONDON)
+    res = fd.build_monthly(days, sc_per_day=60.0, now_local=now_local)
+    cur = res["current"]
+    # Complete-day daily average = 100p unit + 60p SC = 160p/day (unaffected by partial day)
+    assert cur["avg_daily_cost_pence"] == pytest.approx(160.0)
+    assert cur["projected_cost_pence"] == pytest.approx(160.0 * 31)
+    # Spent so far = 250p unit + 2.5 days * 60p SC = 400p
+    assert cur["cost_pence"] == pytest.approx(400.0)
+    assert res["previous"]["month"] == "2026-11"
+    assert res["previous"]["avg_daily_cost_pence"] == pytest.approx(260.0)
+
+
+def test_battery_catalog_uses_pinned_verification_date():
+    cat = fd.build_battery_catalog("2026-12-31T00:00:00Z")
+    assert cat["prices_verified"] == fd.BATTERY_PRICES_VERIFIED
+    assert cat["prices_verified"] != "2026-12-31"

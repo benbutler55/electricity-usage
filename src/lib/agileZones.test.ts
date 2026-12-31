@@ -9,8 +9,10 @@ import {
   expandToHalfHours,
   peakDemandKw,
   assessOutputPower,
+  calcCostAnalysisMetrics,
   PEAK_POWER_SAFETY_FACTOR,
 } from './agileZones'
+import { penceToPounds, londonDayBoundsMs, londonHourAndDow } from './formatters'
 
 // --- helpers -------------------------------------------------------------
 
@@ -210,21 +212,79 @@ describe('peakDemandKw', () => {
     expect(peakDemandKw(undefined)).toBe(0)
     expect(peakDemandKw([])).toBe(0)
   })
-  it('ignores the cheap overnight charging spike, using the busiest dear-rate hour', () => {
+  it('converts half-hour avg_kwh to hourly kW (×2) and ignores cheap overnight charging spikes', () => {
     const cells: HeatmapCell[] = [
-      // overnight storage-heater charge: high draw but CHEAP price → excluded
+      // overnight storage-heater charge: 3.2 kWh/half-hour (6.4 kW) but CHEAP price → excluded
       { hour: 2, day_of_week: 0, avg_kwh: 3.2, avg_price_inc_vat: 8 } as HeatmapCell,
-      // expensive evening hour the battery would actually discharge into
+      // expensive evening hour: 1.4 kWh/half-hour → 2.8 kW average power
       { hour: 18, day_of_week: 0, avg_kwh: 1.4, avg_price_inc_vat: 35 } as HeatmapCell,
     ]
-    expect(peakDemandKw(cells)).toBeCloseTo(1.4)
+    expect(peakDemandKw(cells)).toBeCloseTo(2.8)
   })
-  it('falls back to the overall busiest hour when no hour reaches the dear tier', () => {
+  it('falls back to the overall busiest hour (×2) when no hour reaches the dear tier', () => {
     const cells: HeatmapCell[] = [
       { hour: 2, day_of_week: 0, avg_kwh: 3.2, avg_price_inc_vat: 8 } as HeatmapCell,
       { hour: 18, day_of_week: 0, avg_kwh: 1.4, avg_price_inc_vat: 12 } as HeatmapCell,
     ]
-    expect(peakDemandKw(cells)).toBeCloseTo(3.2)
+    expect(peakDemandKw(cells)).toBeCloseTo(6.4)
+  })
+})
+
+describe('calcCostAnalysisMetrics', () => {
+  it('computes true daily peak kWh without over-counting across 7 weekdays', () => {
+    // 7 days × 24 hours: 0.5 kWh per half-hour (= 1.0 kWh/hr) during peak 16-18h at 35p,
+    // 0.25 kWh per half-hour (= 0.5 kWh/hr) during cheap 2am at 10p, and 20p elsewhere.
+    const cells: HeatmapCell[] = []
+    for (let dow = 0; dow < 7; dow++) {
+      for (let hour = 0; hour < 24; hour++) {
+        const isPeak = hour >= 16 && hour <= 18
+        const isCheap = hour === 2
+        cells.push({
+          hour,
+          day_of_week: dow,
+          avg_price_inc_vat: isPeak ? 35 : isCheap ? 10 : 20,
+          avg_kwh: isPeak ? 0.5 : 0.25,
+          avg_cost_pence: 0,
+          sample_count: 8,
+        })
+      }
+    }
+    const m = calcCostAnalysisMetrics(cells)!
+    // 3 peak hours × (0.5 kWh/slot × 2 slots/hr) = 3.0 kWh/day (NOT 21 × 0.5 = 10.5!)
+    expect(m.dailyPeakKwh).toBeCloseTo(3.0, 5)
+    expect(m.cheapestHour.hour).toBe(2)
+    expect(m.cheapestHour.avgPrice).toBeCloseTo(10, 5)
+    // Shifting 3.0 kWh from 35p to 10p saves 75p/day
+    expect(m.dailyShiftSavingPence).toBeCloseTo(75, 5)
+  })
+})
+
+describe('formatters — currency and Europe/London timezone helpers', () => {
+  it('formats negative values, pence, and thousands separators cleanly', () => {
+    expect(penceToPounds(-523)).toBe('-£5.23')
+    expect(penceToPounds(4260)).toBe('£42.60')
+    expect(penceToPounds(750000)).toBe('£7,500')
+  })
+
+  it('computes 23h spring-forward and 25h autumn-back London day bounds', () => {
+    // UK spring forward: Sunday 2026-03-29 (23 hours)
+    const spring = londonDayBoundsMs(new Date('2026-03-29T12:00:00Z'), 0)
+    expect((spring.endMs - spring.startMs) / 3_600_000).toBe(23)
+
+    // UK autumn back: Sunday 2026-10-25 (25 hours)
+    const autumn = londonDayBoundsMs(new Date('2026-10-25T12:00:00Z'), 0)
+    expect((autumn.endMs - autumn.startMs) / 3_600_000).toBe(25)
+
+    // Normal GMT day: 24 hours
+    const normal = londonDayBoundsMs(new Date('2026-12-30T12:00:00Z'), 0)
+    expect((normal.endMs - normal.startMs) / 3_600_000).toBe(24)
+  })
+
+  it('computes Europe/London hour and weekday even across UTC midnight in BST', () => {
+    // 2026-06-01T23:30:00Z is Tuesday 2026-06-02 00:30 BST (hour=0, dow=1 Tue)
+    const { hour, dow } = londonHourAndDow(new Date('2026-06-01T23:30:00Z').getTime())
+    expect(hour).toBe(0)
+    expect(dow).toBe(1)
   })
 })
 

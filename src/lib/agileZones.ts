@@ -1,5 +1,5 @@
 import type { PriceSlot, HeatmapCell } from '../types/data'
-import { localDateString } from './formatters'
+import { localDateString, londonHourAndDow } from './formatters'
 
 export const PRICE_THRESHOLDS = {
   negative: 0,
@@ -10,10 +10,7 @@ export const PRICE_THRESHOLDS = {
 export const CHARGE_RATE_KW = 2.5   // default charge rate; pass battery-specific rate where known
 export const ROUND_TRIP_EFFICIENCY = 0.92
 
-const TZ = 'Europe/London'
 const HALF_HOUR_MS = 30 * 60 * 1000
-// Reused across hot loops — constructing an Intl formatter per call is costly.
-const LONDON_HOUR_FMT = new Intl.DateTimeFormat('en-GB', { hour: 'numeric', hour12: false, timeZone: TZ })
 
 const ms = (iso: string): number => new Date(iso).getTime()
 
@@ -59,12 +56,9 @@ export function slotDurationHours(slot: PriceSlot): number {
   return Number.isFinite(h) && h > 0 ? h : 0.5
 }
 
-/** London (hour, day-of-week Mon=0) for an instant. */
+/** London (hour, day-of-week Mon=0) for an instant, independent of browser TZ. */
 function londonHourDow(epochMs: number): { hour: number; dow: number } {
-  const dt = new Date(epochMs)
-  const hour = Number(LONDON_HOUR_FMT.format(dt)) % 24
-  const dow = (dt.getDay() + 6) % 7
-  return { hour, dow }
+  return londonHourAndDow(epochMs)
 }
 
 /**
@@ -466,20 +460,21 @@ export function comparisonSavings(
  * Average power (kW) drawn during the home's busiest EXPENSIVE-rate hour — the
  * load the battery would actually have to cover by discharging.
  *
- * Heatmap cells are hourly, so a cell's avg_kwh over one hour is already an
- * average power in kW.  We look only at hours in the dear price tier (≥ mid):
- * a storage-heater home's true peak draw is the cheap OVERNIGHT charging window,
- * but the battery charges (not discharges) then, so counting it would over-warn.
- * Falls back to all hours when nothing reaches the dear tier (e.g. a flat-rate
- * heatmap).  NOTE: still an average over the hour AND the sampled weeks — real
- * instantaneous draw spikes above it, which is why assessOutputPower can apply a
- * margin via PEAK_POWER_SAFETY_FACTOR.
+ * Heatmap cells average 30-minute meter slots (`avg_kwh` is kWh per 0.5h), so
+ * average power during that hour is `avg_kwh * 2` kW.  We look only at hours in
+ * the dear price tier (≥ mid): a storage-heater home's true peak draw is the
+ * cheap OVERNIGHT charging window, but the battery charges (not discharges)
+ * then, so counting it would over-warn.  Falls back to all hours when nothing
+ * reaches the dear tier (e.g. a flat-rate heatmap).  NOTE: still an average
+ * over the hour AND the sampled weeks — real instantaneous draw spikes above
+ * it, which is why assessOutputPower can apply a margin via
+ * PEAK_POWER_SAFETY_FACTOR.
  */
 export function peakDemandKw(cells?: HeatmapCell[]): number {
   if (!cells?.length) return 0
   const dear = cells.filter(c => c.avg_price_inc_vat >= PRICE_THRESHOLDS.mid)
   const relevant = dear.length ? dear : cells
-  return Math.max(...relevant.map(c => c.avg_kwh))
+  return Math.max(...relevant.map(c => c.avg_kwh * 2))
 }
 
 export interface OutputVerdict {
@@ -527,4 +522,71 @@ export function estimatedShiftSaving(
   if (slots.length === 0 || peakKwh <= 0) return 0
   const cheapest = Math.min(...slots.map(s => s.value_inc_vat))
   return Math.max(0, (peakPrice - cheapest) * peakKwh)
+}
+
+export interface CostAnalysisMetrics {
+  cheapestHour: { hour: number; avgPrice: number }
+  peakHour: { hour: number; avgPrice: number }
+  peakPct: number
+  dailyPeakKwh: number
+  avgPeakPrice: number
+  dailyShiftSavingPence: number
+}
+
+/**
+ * Derives 30-day cost-analysis metrics from heatmap cells.
+ *
+ * Each HeatmapCell's `avg_kwh` is the mean kWh per 30-minute slot for one
+ * (hour, day_of_week) bucket, so an hour's typical consumption across the week
+ * is `weightedMean(avg_kwh) * 2`. Summing across the 3 peak hours (16:00-19:00)
+ * yields true average daily peak kWh (avoiding the 7-day × 0.5h = 3.5× overcount).
+ */
+export function calcCostAnalysisMetrics(cells: HeatmapCell[]): CostAnalysisMetrics | null {
+  if (cells.length === 0) return null
+
+  const byHour = new Map<number, { priceNum: number; kwhNum: number; weight: number }>()
+  for (const c of cells) {
+    const w = Math.max(c.sample_count, 1)
+    const cur = byHour.get(c.hour) ?? { priceNum: 0, kwhNum: 0, weight: 0 }
+    cur.priceNum += c.avg_price_inc_vat * w
+    cur.kwhNum += c.avg_kwh * w
+    cur.weight += w
+    byHour.set(c.hour, cur)
+  }
+
+  const hourStats = [...byHour.entries()].map(([hour, v]) => ({
+    hour,
+    avgPrice: v.priceNum / v.weight,
+    avgHourlyKwh: (v.kwhNum / v.weight) * 2, // 2 half-hour slots per hour
+  }))
+  if (hourStats.length === 0) return null
+
+  const cheapestHour = hourStats.reduce((a, b) => (a.avgPrice < b.avgPrice ? a : b))
+  const peakHour = hourStats.reduce((a, b) => (a.avgPrice > b.avgPrice ? a : b))
+
+  const peakHours = new Set([16, 17, 18])
+  const peakKwhWeighted = cells
+    .filter(c => peakHours.has(c.hour))
+    .reduce((a, c) => a + c.avg_kwh * Math.max(c.sample_count, 1), 0)
+  const totalKwhWeighted = cells.reduce((a, c) => a + c.avg_kwh * Math.max(c.sample_count, 1), 0)
+  const peakPct = totalKwhWeighted > 0 ? (peakKwhWeighted / totalKwhWeighted) * 100 : 0
+
+  const peakHourStats = hourStats.filter(h => peakHours.has(h.hour))
+  const dailyPeakKwh = peakHourStats.reduce((a, h) => a + h.avgHourlyKwh, 0)
+  const avgPeakPrice = dailyPeakKwh > 0
+    ? peakHourStats.reduce((a, h) => a + h.avgPrice * h.avgHourlyKwh, 0) / dailyPeakKwh
+    : (peakHourStats.length
+        ? peakHourStats.reduce((a, h) => a + h.avgPrice, 0) / peakHourStats.length
+        : 0)
+
+  const dailyShiftSavingPence = Math.max(0, (avgPeakPrice - cheapestHour.avgPrice) * dailyPeakKwh)
+
+  return {
+    cheapestHour: { hour: cheapestHour.hour, avgPrice: cheapestHour.avgPrice },
+    peakHour: { hour: peakHour.hour, avgPrice: peakHour.avgPrice },
+    peakPct,
+    dailyPeakKwh,
+    avgPeakPrice,
+    dailyShiftSavingPence,
+  }
 }

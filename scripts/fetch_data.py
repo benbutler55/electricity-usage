@@ -199,13 +199,27 @@ def _utc_key(ts: str) -> str:
     )
 
 
+def _expected_slots_for_london_date(date_str: str) -> int:
+    """Return expected half-hour slots for a Europe/London calendar date (46, 48, or 50)."""
+    y, m, d = (int(x) for x in date_str.split("-"))
+    start_local = datetime(y, m, d, 0, 0, tzinfo=LONDON)
+    next_day = datetime(y, m, d, 0, 0) + timedelta(days=1)
+    end_local = datetime(
+        next_day.year, next_day.month, next_day.day, 0, 0, tzinfo=LONDON
+    )
+    seconds = (
+        end_local.astimezone(timezone.utc) - start_local.astimezone(timezone.utc)
+    ).total_seconds()
+    return max(1, int(round(seconds / 1800)))
+
+
 def build_daily(
-    consumption_30d: list[dict], prices_map: dict[str, float]
+    consumption_slots: list[dict], prices_map: dict[str, float]
 ) -> list[dict]:
     by_day: dict[str, dict] = defaultdict(
         lambda: {"cost_pence": 0.0, "kwh": 0.0, "slot_count": 0}
     )
-    for slot in consumption_30d:
+    for slot in consumption_slots:
         dt_local = datetime.fromisoformat(
             slot["interval_start"].replace("Z", "+00:00")
         ).astimezone(LONDON)
@@ -223,7 +237,7 @@ def build_daily(
             "cost_pence": round(d["cost_pence"], 4),
             "kwh": round(d["kwh"], 4),
             "slot_count": d["slot_count"],
-            "complete": d["slot_count"] >= 48,
+            "complete": d["slot_count"] >= _expected_slots_for_london_date(date_str),
         }
         for date_str in sorted(by_day.keys())
         for d in [by_day[date_str]]
@@ -276,41 +290,73 @@ def _days_in_month(yyyymm: str) -> int:
     return (next_month - datetime(year, month, 1)).days
 
 
-def build_monthly(days: list[dict], sc_per_day: float) -> dict:
-    now_local = datetime.now(LONDON)
+def build_monthly(
+    days: list[dict], sc_per_day: float, now_local: datetime | None = None
+) -> dict:
+    now_local = now_local or datetime.now(LONDON)
     current_month = now_local.strftime("%Y-%m")
     prev_dt = now_local.replace(day=1) - timedelta(days=1)
     prev_month = prev_dt.strftime("%Y-%m")
 
     def aggregate(month_str: str) -> dict:
         month_days = [d for d in days if d["date"].startswith(month_str)]
+        days_in_month = _days_in_month(month_str)
         if not month_days:
             return {
                 "month": month_str,
                 "cost_pence": 0.0,
                 "kwh": 0.0,
                 "days_complete": 0,
-                "days_in_month": _days_in_month(month_str),
+                "days_in_month": days_in_month,
                 "projected_cost_pence": 0.0,
                 "avg_daily_cost_pence": 0.0,
             }
         unit_cost = sum(d["cost_pence"] for d in month_days)
         total_kwh = sum(d["kwh"] for d in month_days)
-        complete_days = sum(1 for d in month_days if d["complete"])
-        days_in_month = _days_in_month(month_str)
-        total_cost = unit_cost + sc_per_day * complete_days
-        avg = total_cost / max(complete_days, 1)
+        complete_records = [d for d in month_days if d["complete"]]
+        complete_days = len(complete_records)
+
+        # Prorate standing charge for partial days so spent-so-far grows smoothly
+        # and a fully complete month carries exactly days_in_month × standing charge.
+        effective_days = sum(
+            1.0
+            if d["complete"]
+            else min(
+                1.0,
+                d["slot_count"] / _expected_slots_for_london_date(d["date"]),
+            )
+            for d in month_days
+        )
+        total_cost = unit_cost + sc_per_day * effective_days
+
+        # Compute daily average strictly from complete days when available so a
+        # partial day's slots cannot distort the projection; fall back to
+        # fractional-day weighting only at the very start of a month.
+        if complete_days > 0:
+            complete_unit_cost = sum(d["cost_pence"] for d in complete_records)
+            avg = (complete_unit_cost / complete_days) + sc_per_day
+        elif effective_days > 0:
+            avg = (unit_cost / effective_days) + sc_per_day
+        else:
+            avg = 0.0
+
+        projected = (
+            total_cost if complete_days >= days_in_month else avg * days_in_month
+        )
         return {
             "month": month_str,
             "cost_pence": round(total_cost, 2),
             "kwh": round(total_kwh, 3),
             "days_complete": complete_days,
             "days_in_month": days_in_month,
-            "projected_cost_pence": round(avg * days_in_month, 2),
+            "projected_cost_pence": round(projected, 2),
             "avg_daily_cost_pence": round(avg, 2),
         }
 
     return {"current": aggregate(current_month), "previous": aggregate(prev_month)}
+
+
+BATTERY_PRICES_VERIFIED = "2026-06-13"
 
 
 # Whole-home batteries wire into the consumer unit and can power general household
@@ -553,10 +599,10 @@ def fetch_tariff_comparison(client: OctopusClient, region: str) -> list[dict]:
 
 
 def build_battery_catalog(fetched_at: str) -> dict:
-    # Prices are maintained manually here; update and push when manufacturers change pricing
+    # Prices are maintained manually here; update BATTERY_PRICES_VERIFIED when refreshing pricing
     return {
         "generated_at": fetched_at,
-        "prices_verified": fetched_at[:10],
+        "prices_verified": BATTERY_PRICES_VERIFIED,
         "batteries": BATTERY_CATALOG,
     }
 
@@ -605,15 +651,14 @@ def main() -> None:
         price_slots = fetch_prices(client, product_slug, tariff_code)
         if not price_slots:
             raise ValueError("Octopus API returned zero Agile price slots")
-        now = now_utc()
-        tomorrow_start = (now + timedelta(days=1)).replace(
+        now_local = datetime.now(LONDON)
+        tomorrow_local = now_local.replace(
             hour=0, minute=0, second=0, microsecond=0
-        )
+        ) + timedelta(days=1)
+        tomorrow_start_utc = tomorrow_local.astimezone(timezone.utc)
         tomorrow_available = any(
-            datetime.fromisoformat(s["valid_from"].replace("Z", "+00:00")).replace(
-                tzinfo=None
-            )
-            >= tomorrow_start.replace(tzinfo=None)
+            datetime.fromisoformat(s["valid_from"].replace("Z", "+00:00"))
+            >= tomorrow_start_utc
             for s in price_slots
         )
         write_json(
@@ -655,14 +700,28 @@ def main() -> None:
         print(f"WARNING: could not fetch standing charge: {e}", file=sys.stderr)
 
     try:
-        consumption_30d = fetch_consumption(client, mpan, serial, hours=30 * 24)
-
-        print("Fetching historical prices (30d)…")
+        # Fetch back to the 1st of the previous Europe/London calendar month (or
+        # 30 days, whichever is earlier) so monthly.json always has a complete
+        # previous month, while daily.json & heatmap.json stay scoped to 30 days.
         now = now_utc()
+        now_local = now.astimezone(LONDON)
+        prev_month_last_day = now_local.replace(
+            day=1, hour=0, minute=0, second=0, microsecond=0
+        ) - timedelta(days=1)
+        prev_month_start_utc = prev_month_last_day.replace(day=1).astimezone(
+            timezone.utc
+        )
+        cutoff_30d_utc = now - timedelta(days=30)
+        history_start_utc = min(cutoff_30d_utc, prev_month_start_utc)
+        history_hours = int((now - history_start_utc).total_seconds() // 3600) + 1
+
+        consumption_hist = fetch_consumption(client, mpan, serial, hours=history_hours)
+
+        print(f"Fetching historical prices ({history_hours}h)…")
         hist_slots = client.paginate(
             f"/products/{product_slug}/electricity-tariffs/{tariff_code}/standard-unit-rates/",
             {
-                "period_from": iso(now - timedelta(days=30)),
+                "period_from": iso(history_start_utc),
                 "period_to": iso(now),
             },
             authenticated=False,
@@ -670,8 +729,16 @@ def main() -> None:
         for s in hist_slots:
             prices_map[_utc_key(s["valid_from"])] = s["value_inc_vat"]
 
-        days = build_daily(consumption_30d, prices_map)
-        write_json("daily.json", {"fetched_at": fetched_at, "days": days})
+        consumption_30d = [
+            s
+            for s in consumption_hist
+            if datetime.fromisoformat(s["interval_start"].replace("Z", "+00:00"))
+            >= cutoff_30d_utc
+        ]
+
+        days_30d = build_daily(consumption_30d, prices_map)
+        days_all = build_daily(consumption_hist, prices_map)
+        write_json("daily.json", {"fetched_at": fetched_at, "days": days_30d})
 
         write_json(
             "heatmap.json",
@@ -687,7 +754,7 @@ def main() -> None:
             {
                 "fetched_at": fetched_at,
                 "standing_charge_per_day": round(sc_per_day, 4),
-                **build_monthly(days, sc_per_day),
+                **build_monthly(days_all, sc_per_day, now_local=now_local),
             },
         )
     except Exception as e:

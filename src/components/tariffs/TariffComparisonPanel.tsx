@@ -2,19 +2,7 @@ import { useData } from '../../hooks/useData'
 import { usePrices } from '../../hooks/usePrices'
 import type { TariffComparisonData, TariffEntry, PriceSlot } from '../../types/data'
 import { tierColour } from '../../lib/priceColour'
-
-/** Returns the ms timestamp of midnight today in Europe/London. */
-function londonMidnightMs(): number {
-  const now = new Date()
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Europe/London',
-    hour: 'numeric',
-    minute: 'numeric',
-    hour12: false,
-  }).format(now)
-  const [h, m] = parts.split(':').map(Number)
-  return now.getTime() - (h * 3600 + m * 60) * 1000 - now.getSeconds() * 1000 - now.getMilliseconds()
-}
+import { londonDayBoundsMs } from '../../lib/formatters'
 
 interface Band {
   leftPct: number
@@ -23,15 +11,15 @@ interface Band {
 }
 
 function slotsToBands(slots: PriceSlot[]): Band[] {
-  const midnight = londonMidnightMs()
-  const end = midnight + 86400000
+  const { startMs: midnight, endMs: end } = londonDayBoundsMs()
+  const span = Math.max(1, end - midnight)
   return slots
     .map(s => ({ from: +new Date(s.valid_from), to: +new Date(s.valid_to), price: s.value_inc_vat }))
     .filter(s => s.to > midnight && s.from < end)
     .sort((a, b) => a.from - b.from)
     .map(s => ({
-      leftPct: (Math.max(s.from, midnight) - midnight) / 86400000 * 100,
-      widthPct: (Math.min(s.to, end) - Math.max(s.from, midnight)) / 86400000 * 100,
+      leftPct: ((Math.max(s.from, midnight) - midnight) / span) * 100,
+      widthPct: ((Math.min(s.to, end) - Math.max(s.from, midnight)) / span) * 100,
       price: s.price,
     }))
 }

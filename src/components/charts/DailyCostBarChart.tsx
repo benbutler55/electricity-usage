@@ -6,15 +6,16 @@ import type { ValueType, NameType } from 'recharts/types/component/DefaultToolti
 import { useDaily } from '../../hooks/useDaily'
 import { LoadingSpinner } from '../shared/LoadingSpinner'
 import { ErrorBanner } from '../shared/ErrorBanner'
-import { penceToPounds } from '../../lib/formatters'
+import { penceToPounds, localDateString } from '../../lib/formatters'
 
 export function DailyCostBarChart() {
   const { data, loading, error } = useDaily()
 
   if (loading) return <LoadingSpinner />
   if (error || !data) return <ErrorBanner />
+  if (data.days.length === 0) return <ErrorBanner message="No daily cost history yet" />
 
-  const today = new Date().toISOString().slice(0, 10)
+  const today = localDateString(new Date())
 
   const points = data.days.map(d => ({
     label: new Date(d.date + 'T12:00:00Z').toLocaleDateString('en-GB', {
@@ -27,7 +28,9 @@ export function DailyCostBarChart() {
     isToday: d.date === today,
   }))
 
-  const avg = points.reduce((a, p) => a + p.cost, 0) / points.length
+  const completePoints = points.filter(p => p.complete)
+  const avgBasis = completePoints.length > 0 ? completePoints : points
+  const avg = avgBasis.reduce((a, p) => a + p.cost, 0) / avgBasis.length
 
   return (
     <div className="bg-slate-800 rounded-xl p-5 border border-slate-700">

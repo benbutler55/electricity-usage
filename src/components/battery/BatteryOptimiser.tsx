@@ -4,7 +4,7 @@ import { useData } from '../../hooks/useData'
 import type { HeatmapData, BatteryCatalog, BatteryProduct, TariffComparisonData } from '../../types/data'
 import { LoadingSpinner } from '../shared/LoadingSpinner'
 import { ErrorBanner } from '../shared/ErrorBanner'
-import { formatTime, penceToPounds } from '../../lib/formatters'
+import { formatTime, penceToPounds, londonDayBoundsMs } from '../../lib/formatters'
 import { tierColour } from '../../lib/priceColour'
 import { scheduleSlots, comparisonSavings, representativeComparisonDay, sliceToDay, expandToHalfHours, peakDemandKw, assessOutputPower, ROUND_TRIP_EFFICIENCY } from '../../lib/agileZones'
 import type { ScheduledSlot } from '../../lib/agileZones'
@@ -124,11 +124,9 @@ export function BatteryOptimiser() {
   if (error || !prices) return <ErrorBanner />
 
   const now = new Date()
-  const tomorrow = new Date(now)
-  tomorrow.setDate(tomorrow.getDate() + 1)
-  tomorrow.setHours(0, 0, 0, 0)
+  const tomorrowStartMs = londonDayBoundsMs(now, 1).startMs
 
-  const tomorrowSlots = prices.slots.filter(s => new Date(s.valid_from) >= tomorrow)
+  const tomorrowSlots = prices.slots.filter(s => new Date(s.valid_from).getTime() >= tomorrowStartMs)
   const todayRemaining = prices.slots.filter(s => new Date(s.valid_from) >= now)
   const targetSlots = tomorrowSlots.length >= 24 ? tomorrowSlots : todayRemaining
   const usingTomorrow = tomorrowSlots.length >= 24
@@ -311,7 +309,7 @@ export function BatteryOptimiser() {
           )}
           {selected && selectedSavings.monthlyPence > 0 && (
             <p className="text-xs text-slate-500">
-              payback {Math.round((selected.price_gbp + selected.install_gbp) / (selectedSavings.monthlyPence / 100))} mo
+              payback {((selected.price_gbp + selected.install_gbp) / (selectedSavings.monthlyPence / 100) / 12).toFixed(1)} yrs
             </p>
           )}
         </div>
@@ -319,8 +317,8 @@ export function BatteryOptimiser() {
 
       {selectedSavings.isConsumptionLimited && (
         <div className="mb-4 px-3 py-2 bg-amber-900/20 border border-amber-800/40 rounded-lg text-xs text-amber-400">
-          Saving capped at ~{selectedSavings.effectiveKwh.toFixed(1)} kWh/day by typical peak consumption.
-          Shift high-load appliances (EV, dishwasher, washing machine) into the discharge window to approach the max.
+          Saving capped at ~{selectedSavings.effectiveKwh.toFixed(1)} kWh/day by typical peak consumption (less than this battery&apos;s capacity).
+          A smaller battery may offer faster payback — shiftable appliances are always cheaper run directly during cheap slots than cycled through a battery.
         </div>
       )}
 
@@ -416,7 +414,7 @@ export function BatteryOptimiser() {
       )}
 
       <p className="text-xs text-slate-600 mt-4">
-        Charges during cheapest slots; discharges at all slots above break-even (avg charge ÷ {ROUND_TRIP_EFFICIENCY * 100}% efficiency) in time order — multi-cycle if cheap midday slots allow recharging.
+        Charges during cheapest slots; discharges at all slots above break-even (avg charge ÷ {Math.round((selected?.efficiency ?? ROUND_TRIP_EFFICIENCY) * 100)}% AC round-trip efficiency) in time order — multi-cycle if cheap midday slots allow recharging.
         Prices verified {catalog?.prices_verified ?? 'at build time'} — update <code>BATTERY_CATALOG</code> in <code>scripts/fetch_data.py</code> when they change.
       </p>
     </div>
