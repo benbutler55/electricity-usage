@@ -1,2 +1,1 @@
 requests>=2.32
-python-dateutil>=2.9

@@ -16,11 +16,11 @@ from octopus_client import OctopusClient  # noqa: E402  (path set above)
 
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
-from dateutil import tz
-
-LONDON = tz.gettz("Europe/London")
-OUT_DIR = "public/data"
+LONDON = ZoneInfo("Europe/London")
+OUT_DIR = str(Path(__file__).resolve().parent.parent / "public" / "data")
 
 # Exit code signalling "couldn't reach the API this run" (e.g. an intermittent
 # edge/WAF 403). The workflow treats it as soft: keep the last successful deploy
@@ -48,6 +48,8 @@ def find_active_meter_serial(
     client: OctopusClient, mpan: str, serials: list[str]
 ) -> str:
     """Try each meter serial and return the first one that has consumption data."""
+    if not serials:
+        return ""
     now = now_utc()
     period_from = iso(now - timedelta(hours=48))
     path = f"/electricity-meter-points/{mpan}/meters/{{serial}}/consumption/"
@@ -75,8 +77,19 @@ def find_active_meter_serial(
 def fetch_account(client: OctopusClient, account_number: str) -> dict:
     print("Fetching account info…")
     data = client.get(f"/accounts/{account_number}/")
-    prop = data["properties"][0]
-    emp = prop["electricity_meter_points"][0]
+    properties = data.get("properties", [])
+    if not properties:
+        raise ValueError("No properties found on account")
+    # Prefer the active property (moved_out_at is None) over historical addresses
+    prop = next((p for p in properties if p.get("moved_out_at") is None), properties[0])
+    meter_points = prop.get("electricity_meter_points", [])
+    if not meter_points:
+        raise ValueError("No electricity meter points found on active property")
+    # Prefer the import MPAN over any export MPAN (e.g. solar/battery SEG export)
+    emp = next(
+        (m for m in meter_points if not m.get("is_export", False)),
+        meter_points[0],
+    )
     mpan = emp["mpan"]
 
     # Collect all meter serials — accounts may have multiple (old + new after upgrade)
@@ -439,6 +452,67 @@ COMPARISON_TARIFFS = [
 ]
 
 
+def discover_comparison_tariffs(client: OctopusClient) -> list[dict]:
+    """Resolve the latest open residential product slug per comparison family.
+
+    Falls back to COMPARISON_TARIFFS for any family that cannot be discovered
+    (or if /products/ is unreachable), so periodic Octopus slug rotations don't
+    silently break rate fetches.
+    """
+    resolved = [dict(t) for t in COMPARISON_TARIFFS]
+    try:
+        products = client.paginate(
+            "/products/",
+            {"brand": "OCTOPUS_ENERGY", "is_business": "false", "is_prepay": "false"},
+            authenticated=False,
+        )
+    except Exception as e:
+        print(
+            f"  WARNING: could not discover latest tariff slugs, using defaults: {e}",
+            file=sys.stderr,
+        )
+        return resolved
+
+    now = now_utc()
+    open_import = []
+    for p in products:
+        if p.get("is_business") or p.get("is_prepay") or p.get("is_restricted"):
+            continue
+        if p.get("direction") and p["direction"] != "IMPORT":
+            continue
+        avail_to = p.get("available_to")
+        if avail_to and datetime.fromisoformat(avail_to.replace("Z", "+00:00")) <= now:
+            continue
+        code = p.get("code", "")
+        if "OUTGOING" in code or "EXPORT" in code:
+            continue
+        open_import.append(p)
+
+    # Sort newest available_from first so we pick the current version of each family
+    open_import.sort(key=lambda p: p.get("available_from") or "", reverse=True)
+
+    matchers = {
+        "go": lambda c: c.startswith("GO-") and not c.startswith("GO-FASTER"),
+        "cosy": lambda c: c.startswith("COSY-"),
+        "flux": lambda c: c.startswith("INTELLI-FLUX-IMPORT-"),
+        "flexible": lambda c: c.startswith("VAR-"),
+    }
+
+    for entry in resolved:
+        matcher = matchers.get(entry["id"])
+        if not matcher:
+            continue
+        match = next((p for p in open_import if matcher(p.get("code", ""))), None)
+        if match and match.get("code"):
+            if match["code"] != entry["product_slug"]:
+                print(
+                    f"  discovered {entry['name']} slug: {match['code']} (was {entry['product_slug']})"
+                )
+            entry["product_slug"] = match["code"]
+
+    return resolved
+
+
 def fetch_tariff_comparison(client: OctopusClient, region: str) -> list[dict]:
     print("Fetching tariff comparison rates…")
     now = now_utc()
@@ -448,7 +522,7 @@ def fetch_tariff_comparison(client: OctopusClient, region: str) -> list[dict]:
     )
 
     tariffs = []
-    for t in COMPARISON_TARIFFS:
+    for t in discover_comparison_tariffs(client):
         tariff_code = f"E-1R-{t['product_slug']}-{region}"
         path = f"/products/{t['product_slug']}/electricity-tariffs/{tariff_code}/standard-unit-rates/"
         try:
@@ -524,10 +598,13 @@ def main() -> None:
     product_slug = account["product_slug"]
     tariff_code = account["tariff_code"]
     prices_map: dict[str, float] = {}
+    critical_failures: list[str] = []
 
     # Step 2: Agile prices
     try:
         price_slots = fetch_prices(client, product_slug, tariff_code)
+        if not price_slots:
+            raise ValueError("Octopus API returned zero Agile price slots")
         now = now_utc()
         tomorrow_start = (now + timedelta(days=1)).replace(
             hour=0, minute=0, second=0, microsecond=0
@@ -551,21 +628,23 @@ def main() -> None:
             prices_map[_utc_key(s["valid_from"])] = s["value_inc_vat"]
     except Exception as e:
         print(f"WARNING: could not fetch prices: {e}", file=sys.stderr)
+        critical_failures.append(f"prices ({e})")
 
-    # Step 3: Consumption 48h
+    # Step 3: Consumption 72h
     try:
-        consumption_48h = fetch_consumption(client, mpan, serial, hours=72)
+        consumption_72h = fetch_consumption(client, mpan, serial, hours=72)
         write_json(
             "consumption.json",
             {
                 "fetched_at": fetched_at,
                 "period_from": iso(now_utc() - timedelta(hours=72)),
                 "period_to": iso(now_utc()),
-                "slots": consumption_48h,
+                "slots": consumption_72h,
             },
         )
     except Exception as e:
-        print(f"WARNING: could not fetch 48h consumption: {e}", file=sys.stderr)
+        print(f"WARNING: could not fetch 72h consumption: {e}", file=sys.stderr)
+        critical_failures.append(f"consumption ({e})")
 
     # Step 4: Standing charge + consumption 30d + historical prices → daily, heatmap, monthly
     sc_per_day = 0.0
@@ -613,6 +692,7 @@ def main() -> None:
         )
     except Exception as e:
         print(f"WARNING: could not fetch 30d data: {e}", file=sys.stderr)
+        critical_failures.append(f"30d history ({e})")
 
     # Step 5: Tariff comparison rates for Go, Cosy, Flux, Flexible
     try:
@@ -629,6 +709,15 @@ def main() -> None:
         print(f"WARNING: could not fetch tariff comparison: {e}", file=sys.stderr)
 
     write_json("batteries.json", build_battery_catalog(fetched_at))
+
+    if critical_failures:
+        print(
+            "WARNING: critical datasets failed — skipping deploy to preserve last good site: "
+            + ", ".join(critical_failures),
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_FETCH_BLOCKED)
+
     print("Done.")
 
 
