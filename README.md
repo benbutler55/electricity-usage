@@ -4,29 +4,38 @@ Personal electricity usage dashboard for Octopus Energy (Agile tariff), deployed
 
 ## Features
 
-- **Live Agile prices** — half-hourly prices colour-coded by tier (negative / cheap / mid / peak)
-- **Today summary** — cost and consumption for the latest available day; falls back to most recent complete day when today's meter data hasn't arrived yet
-- **Consumption vs price overlay** — 72-hour dual-axis chart overlaying kWh bars with the price line; consumption bars populate as meter data arrives (~24–48h lag)
-- **30-day daily cost chart** with 30-day average reference line
-- **Time-of-day heatmap** — 24h × 7-day SVG grid of average prices; identifies cheapest and most expensive periods across the week
-- **Cost analysis** — peak usage percentage (4–7pm) and estimated daily saving from load-shifting
-- **Battery optimiser** — selectable battery products, grouped into **whole-home (installed)** and **portable** (the latter kept for comparison but flagged as unsuitable for whole-home bill reduction). Shows a price timeline and optimal charge/discharge windows for **both Agile and Octopus Cosy** over the same day so the schedules can be compared side by side (Cosy's coarse rate periods are normalised onto Agile's half-hour grid), estimated daily/monthly savings capped by your actual typical peak consumption, and theoretical maximum. The comparison table scores every battery on Agile vs **Octopus Cosy** (eligible for electric-boiler / storage-heater homes — unlike Octopus Go, which requires an EV) over one representative full day so the figures stay comparable. A **discharge-power check** warns when a battery's continuous output (kW) is below the home's busiest-hour demand, since the shortfall is still imported at the peak rate
-- **Monthly summary** — current month spend vs previous month with projected full-month total
+- **Live status bar** — auto-ticking current & next Agile price badges with countdown, dynamic browser tab title (`⚡ 14.2p · Electricity`), stale-data indicator if a scheduled fetch was skipped, and in-place data refresh (shared fetch cache across cards)
+- **Live Agile prices & appliance window finder** — half-hourly prices colour-coded by tier (negative / `<16p` / `16–30p` / `30p+`) with a `Today & Tomorrow` / `72h + Forecast` range switcher, London midnight day dividers, exact `"now"` marker, and cheapest upcoming contiguous **1h / 2h / 3h** appliance windows
+- **Today summary** — unit cost, consumption, and average rate paid for the latest available day; falls back to the most recent complete day when today's meter data hasn't arrived yet
+- **Consumption vs price overlay** — 72-hour dual-axis chart overlaying tier-coloured kWh bars with the price line, midnight dividers, and per-slot cost tooltips; consumption bars populate as meter data arrives (~24–48h lag)
+- **Tariff comparison with 30-day bill replay** — compares Agile against dynamically discovered Octopus Cosy, Flexible, Go, and Intelligent Flux tariffs with today's time-of-day rate bands and an apples-to-apples **30-day bill replay** over your actual half-hourly meter readings (including standing charges)
+- **30-day daily cost / usage chart** — toggle between unit cost (£) and usage (kWh) with a 30-day complete-day average reference line and rich tooltips (cost, kWh, avg p/kWh)
+- **Time-of-day heatmap** — 24h × 7-day interactive grid with a **Price (p/kWh) / Usage (kWh/h) / Spend (p/h)** metric switcher, clamped tooltips, and tap/keyboard detail pinning
+- **Cost analysis** — cheapest/dearest hours, peak usage percentage & daily kWh (4–7pm), and 30-day estimated daily saving from shifting peak load
+- **Battery optimiser with 30-day backtest** — selectable battery products grouped into **whole-home (installed)** and **portable** (kept for comparison but flagged as unsuitable for whole-home bill reduction). Shows interactive Agile and Octopus Cosy charge/discharge schedules side by side, a **discharge-power check** against your busiest expensive-rate hour (`avg_kwh × 2` kW), and **30-day backtested** monthly savings & payback averaged across actual historical meter usage and Agile/Cosy prices (falling back to a representative full day when backtest data is unavailable)
+- **Monthly summary** — current month spend & projected full-month total (with DST-aware complete-day detection and prorated standing charge) compared against the complete previous calendar month
 
 ## Architecture
 
 ```
-GitHub Actions (every 2h)
-  → Python fetches Octopus Energy API
-      - Account discovery (auto-detects MPAN, meter serial, tariff, region)
-      - Agile prices: 72h history + today + tomorrow → prices.json
-      - Consumption: last 72h → consumption.json
-      - Consumption: last 30 days + historical prices → daily.json
-      - Heatmap aggregation (24h × 7d avg price & kWh) → heatmap.json
-      - Monthly summary (current + previous month) → monthly.json
-      - Account metadata → meta.json
-  → Vite builds React app (JSON included via public/ passthrough)
-  → Deploys to GitHub Pages
+GitHub Actions (every 2h + push to main)
+  → keepalive job (scheduled runs only; actions: write)
+  → build job (contents: read)
+      → Python fetches Octopus Energy API
+          - Account discovery (active property, import MPAN, active meter serial, tariff, region)
+          - Agile prices: 72h history + today + tomorrow → prices.json
+          - Consumption: last 72h → consumption.json
+          - Historical consumption & Agile prices (back to 1st of previous month):
+              - Last 30d daily totals → daily.json
+              - Last 30d heatmap (24h × 7d avg price, kWh & cost per 30-min slot) → heatmap.json
+              - Current & complete previous calendar month summaries → monthly.json
+          - Dynamic tariff discovery + 30d rate replay (Go, Cosy, Flux, Flexible) → tariff_comparison.json
+          - Battery catalogue + 30d actual-usage Agile/Cosy backtest → batteries.json
+          - Account metadata → meta.json
+      → Vite builds React app (JSON included via public/ passthrough)
+      → Uploads GitHub Pages artifact
+  → deploy job (needs: build; pages: write + id-token: write)
+      → Deploys artifact to GitHub Pages (with automatic indexing-delay retry)
 ```
 
 Data files are generated at build time and never committed to git.
@@ -37,9 +46,11 @@ Data files are generated at build time and never committed to git.
 |---|---|---|
 | `prices.json` | Half-hourly Agile prices, 72h back + tomorrow | Every 2h |
 | `consumption.json` | Half-hourly meter readings, last 72h | Every 2h |
-| `daily.json` | Daily cost + kWh totals, last 30 days | Every 2h |
-| `heatmap.json` | Avg price & consumption per hour × day-of-week | Every 2h |
-| `monthly.json` | Current and previous month summaries | Every 2h |
+| `daily.json` | Daily unit cost + kWh totals, last 30 days (DST-aware `complete`) | Every 2h |
+| `heatmap.json` | Avg price, cost & kWh per 30-min slot by hour × day-of-week | Every 2h |
+| `monthly.json` | Current and complete previous calendar month summaries (incl. standing charge) | Every 2h |
+| `tariff_comparison.json` | 72h+tomorrow rate bands + 30-day bill replay for Go, Cosy, Flux & Flexible | Every 2h |
+| `batteries.json` | Battery catalogue specs + 30-day Agile/Cosy backtest results | Every 2h |
 | `meta.json` | MPAN, meter serial, tariff code, fetch timestamp | Every 2h |
 
 ## Setup
@@ -61,7 +72,7 @@ In the repo: Settings → Secrets and variables → Actions → New repository s
 | `OCTOPUS_API_KEY` | Your API key (starts with `sk_`) |
 | `OCTOPUS_ACCOUNT_NUMBER` | Your account number (format: `A-XXXXXXXX`) |
 
-MPAN, meter serial, tariff code, and region are auto-discovered from your account.
+MPAN, meter serial, tariff code, and region are auto-discovered from your active property's import meter point.
 If your account has multiple meters (e.g. after a smart meter upgrade), the script probes each serial and uses the one that returns consumption data.
 
 ### 4. Enable GitHub Pages
@@ -97,22 +108,25 @@ npm run dev
 
 Data files from the Python fetch are served by the Vite dev server from `public/data/`.
 
-### Tests
+### Tests & linting
 
 ```bash
-npm test                    # vitest — battery savings engine (src/lib/*.test.ts)
-python -m pytest scripts/   # Octopus client retry/backoff, User-Agent, failure diagnostics
+npm run lint                # ESLint
+npx tsc --noEmit -p tsconfig.app.json
+npm test                    # Vitest — battery savings, cost analysis, timezone & formatter tests
+npm run build               # Full TypeScript + Vite production build
+ruff check scripts/         # Python linting
+python -m pytest scripts/   # Octopus client + fetch_data unit tests
 ```
 
 ## Notes
 
-- **Keepalive**: on scheduled runs the workflow calls the GitHub API to re-enable itself (`actions: write`), so GitHub's 60-day inactivity auto-disable doesn't silently stop deploys. No dummy commits needed. Live dashboard: https://benbutler55.github.io/electricity-usage/
-- **Resilient fetch**: the Octopus client sends a descriptive `User-Agent` and retries transient 403/429/5xx with jittered backoff (honouring `Retry-After`). If the API is still unreachable after retries (e.g. an intermittent edge/WAF 403 on a CI runner IP), the workflow keeps the **last successful deploy** and skips redeploy rather than publishing empty data or failing the run — a `::warning::` is emitted instead. A genuine `401` (bad/revoked key) still fails the run loudly. On failure the client logs the response body + edge headers so the blocking layer is identifiable.
+- **Split Pages deploy**: `fetch-and-deploy.yml` runs `build` and `deploy` as separate jobs with `concurrency.cancel-in-progress: false` and a 10s retry fallback on `actions/deploy-pages@v5`, preventing the intermittent GitHub Actions artifact-indexing race condition (`No artifacts named "github-pages" were found`).
+- **Keepalive**: on scheduled runs the workflow calls the GitHub API to re-enable itself (`actions: write`), so GitHub's 60-day inactivity auto-disable doesn't silently stop deploys. Live dashboard: https://benbutler55.github.io/electricity-usage/
+- **Resilient fetch**: the Octopus client sends a descriptive `User-Agent` and retries transient 403/429/5xx with jittered backoff (honouring `Retry-After`). If account discovery or any critical dataset (`prices`, `consumption`, `30d history`) fails transiently, `fetch_data.py` exits with code `75` so the workflow keeps the **last successful deploy** and emits a `::warning::` rather than shipping missing JSON files. A genuine `401` (bad/revoked key) still fails loudly.
 - **Meter data lag**: Smart meter readings flow through the DCC and arrive at Octopus ~24–48h after the consumption period. The dashboard handles this gracefully — consumption sections show available data and label the lag.
 - **Agile price publication**: Tomorrow's half-hourly prices are published daily between 4pm and 8pm. The battery optimiser's live *schedule* shows tomorrow once available, falling back to today's remaining prices.
-- **Battery savings formula**: `saving = effectiveKwh × (avgPeakRate − avgChargeRate ÷ efficiency)`. Effective kWh is capped two ways to avoid over-stating savings: by your typical peak-hour consumption (from the heatmap), and by the battery's **discharge power** — each slot can release at most `output_kw × slot-hours`, so a low-output battery can't dump its whole capacity into a short peak window. Charge energy is bounded separately by `charge_rate_kw`.
-- **Savings comparison window**: the comparison table scores every tariff over one *representative complete day* (the latest day with full price coverage), not the live partial-day window. This keeps Agile and Cosy comparable and stops the figures collapsing to £0.00 before tomorrow's Agile prices publish.
-- **Slot duration**: energy moved per slot is derived from each slot's actual `valid_from`→`valid_to` span, so fixed tariffs that return multi-hour rate periods (Cosy) are measured correctly rather than as if every slot were 30 minutes.
-- **Comparison tariff**: the secondary tariff modelled against Agile is **Octopus Cosy** — eligible for electric-boiler and storage-heater homes (Octopus Go requires an EV/smart charger, so it isn't an option for a battery-only home). The purpose-built storage-heater tariff **Snug Octopus** is the ideal fit but has no public API product code and is currently unavailable, so Cosy is the closest live comparator.
-- **Battery catalogue**: `BATTERY_CATALOG` in `scripts/fetch_data.py` carries `output_kw` (continuous discharge power) and a `whole_home` flag. `efficiency` is the **AC round-trip** (grid→battery→home) — the figure that matters for no-solar arbitrage — not the marketing "solar-to-home" number. Specs are sourced from manufacturer datasheets + UK retailer listings; update and re-push when they change.
-- **Discharge-power warning**: `assessOutputPower` flags a battery whose `output_kw` is below the home's busiest **expensive-rate** hour (`peakDemandKw` looks only at dear-tier hours — the ones a battery actually discharges into — so a storage-heater home's cheap overnight charging spike doesn't trigger false warnings). The conservatism is a single knob, `PEAK_POWER_SAFETY_FACTOR` in `src/lib/agileZones.ts`.
+- **Battery savings & backtest**: `saving = effectiveKwh × (avgPeakRate − avgChargeRate ÷ efficiency)`, capped by actual/typical consumption and by each battery's continuous `output_kw` (charge energy bounded separately by `charge_rate_kw`). Monthly savings & payback use a **30-day backtest** against your actual half-hourly meter usage and historical Agile/Cosy prices when available, avoiding single-day Agile volatility.
+- **Comparison tariffs**: `discover_comparison_tariffs()` queries Octopus `/v1/products/` to resolve the latest open residential import product slug for Go, Cosy, Intelligent Flux, and Flexible, falling back to pinned slugs if discovery fails.
+- **Battery catalogue**: `BATTERY_CATALOG` in `scripts/fetch_data.py` carries `output_kw` (continuous discharge power), `whole_home`, and AC round-trip `efficiency`. Update `BATTERY_PRICES_VERIFIED` alongside `BATTERY_CATALOG` when refreshing manufacturer pricing.
+- **Discharge-power warning**: `assessOutputPower` flags a battery whose `output_kw` is below the home's busiest **expensive-rate** hour (`peakDemandKw` converts 30-minute heatmap `avg_kwh` to hourly kW via `× 2` and excludes cheap overnight charging windows). Conservatism is controlled by `PEAK_POWER_SAFETY_FACTOR` in `src/lib/agileZones.ts`.
