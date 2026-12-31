@@ -2,13 +2,12 @@
 
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-import pytest  # noqa: E402
-
-import fetch_data as fd  # noqa: E402
+import fetch_data as fd
+import pytest
 
 
 class DummyClient:
@@ -198,7 +197,7 @@ def test_expected_slots_handles_uk_dst_transitions():
 
 
 def test_build_daily_marks_46_slot_dst_spring_day_complete():
-    start = datetime(2026, 3, 29, 0, 0, tzinfo=timezone.utc)
+    start = datetime(2026, 3, 29, 0, 0, tzinfo=UTC)
     slots = []
     prices = {}
     for i in range(46):
@@ -296,7 +295,7 @@ def test_simulate_tariff_30d_cost_matches_multi_hour_rate_periods():
 
 
 def test_backtest_batteries_30d_computes_savings_across_complete_days():
-    start = datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc)
+    start = datetime(2026, 12, 10, 0, 0, tzinfo=UTC)
     consumption = []
     agile_prices = {}
     for i in range(48):

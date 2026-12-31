@@ -1,0 +1,9 @@
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "I", "UP", "FURB", "RUF"]
+ignore = [
+  "E501",    # long product note strings in BATTERY_CATALOG
+  "RUF001",  # typographic en-dash / multiplication sign in product notes
+  "RUF003",  # typographic en-dash / multiplication sign in comments
+]

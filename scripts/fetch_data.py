@@ -8,17 +8,16 @@ Run from the repo root:
 import json
 import os
 import sys
+from bisect import bisect_right
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 # Allow running from the repo root
 sys.path.insert(0, os.path.dirname(__file__))
 
-from octopus_client import OctopusClient  # noqa: E402  (path set above)
-
-from bisect import bisect_right
-from collections import defaultdict
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from zoneinfo import ZoneInfo
+from octopus_client import OctopusClient
 
 LONDON = ZoneInfo("Europe/London")
 OUT_DIR = str(Path(__file__).resolve().parent.parent / "public" / "data")
@@ -30,7 +29,7 @@ EXIT_FETCH_BLOCKED = 75
 
 
 def now_utc() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def write_json(name: str, data: object) -> None:
@@ -107,8 +106,7 @@ def fetch_account(client: OctopusClient, account_number: str) -> dict:
         (
             a
             for a in agreements
-            if a.get("valid_to") is None
-            or datetime.fromisoformat(a["valid_to"].replace("Z", "+00:00")) > now
+            if a.get("valid_to") is None or datetime.fromisoformat(a["valid_to"]) > now
         ),
         agreements[0] if agreements else None,
     )
@@ -143,8 +141,7 @@ def fetch_standing_charge(
         (
             s
             for s in slots
-            if s.get("valid_to") is None
-            or datetime.fromisoformat(s["valid_to"].replace("Z", "+00:00")) > now
+            if s.get("valid_to") is None or datetime.fromisoformat(s["valid_to"]) > now
         ),
         slots[0],
     )
@@ -193,11 +190,7 @@ def fetch_consumption(
 
 def _utc_key(ts: str) -> str:
     """Normalise any ISO timestamp to UTC Z format for consistent map lookups."""
-    return (
-        datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        .astimezone(timezone.utc)
-        .strftime("%Y-%m-%dT%H:%M:%SZ")
-    )
+    return datetime.fromisoformat(ts).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _expected_slots_for_london_date(date_str: str) -> int:
@@ -208,10 +201,8 @@ def _expected_slots_for_london_date(date_str: str) -> int:
     end_local = datetime(
         next_day.year, next_day.month, next_day.day, 0, 0, tzinfo=LONDON
     )
-    seconds = (
-        end_local.astimezone(timezone.utc) - start_local.astimezone(timezone.utc)
-    ).total_seconds()
-    return max(1, int(round(seconds / 1800)))
+    seconds = (end_local.astimezone(UTC) - start_local.astimezone(UTC)).total_seconds()
+    return max(1, round(seconds / 1800))
 
 
 def build_daily(
@@ -221,9 +212,7 @@ def build_daily(
         lambda: {"cost_pence": 0.0, "kwh": 0.0, "slot_count": 0}
     )
     for slot in consumption_slots:
-        dt_local = datetime.fromisoformat(
-            slot["interval_start"].replace("Z", "+00:00")
-        ).astimezone(LONDON)
+        dt_local = datetime.fromisoformat(slot["interval_start"]).astimezone(LONDON)
         day_key = dt_local.strftime("%Y-%m-%d")
         kwh = slot["consumption"]
         price = prices_map.get(_utc_key(slot["interval_start"]))
@@ -252,9 +241,7 @@ def build_heatmap(
         lambda: {"prices": [], "costs": [], "kwhs": []}
     )
     for slot in consumption_30d:
-        dt_local = datetime.fromisoformat(
-            slot["interval_start"].replace("Z", "+00:00")
-        ).astimezone(LONDON)
+        dt_local = datetime.fromisoformat(slot["interval_start"]).astimezone(LONDON)
         hour = dt_local.hour
         dow = dt_local.weekday()
         kwh = slot["consumption"]
@@ -528,7 +515,7 @@ def discover_comparison_tariffs(client: OctopusClient) -> list[dict]:
         if p.get("direction") and p["direction"] != "IMPORT":
             continue
         avail_to = p.get("available_to")
-        if avail_to and datetime.fromisoformat(avail_to.replace("Z", "+00:00")) <= now:
+        if avail_to and datetime.fromisoformat(avail_to) <= now:
             continue
         code = p.get("code", "")
         if "OUTGOING" in code or "EXPORT" in code:
@@ -561,7 +548,7 @@ def discover_comparison_tariffs(client: OctopusClient) -> list[dict]:
 
 
 def _parse_ts(ts: str) -> float:
-    return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+    return datetime.fromisoformat(ts).timestamp()
 
 
 def _build_rate_lookup(
@@ -716,9 +703,7 @@ def backtest_batteries_30d(
     by_day_cons: dict[str, dict[float, float]] = defaultdict(dict)
     by_day_agile: dict[str, list[tuple[float, float]]] = defaultdict(list)
     for c in consumption_30d:
-        dt_utc = datetime.fromisoformat(
-            c["interval_start"].replace("Z", "+00:00")
-        ).astimezone(timezone.utc)
+        dt_utc = datetime.fromisoformat(c["interval_start"]).astimezone(UTC)
         ts = dt_utc.timestamp()
         day_key = dt_utc.astimezone(LONDON).strftime("%Y-%m-%d")
         key = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -946,10 +931,9 @@ def main() -> None:
         tomorrow_local = now_local.replace(
             hour=0, minute=0, second=0, microsecond=0
         ) + timedelta(days=1)
-        tomorrow_start_utc = tomorrow_local.astimezone(timezone.utc)
+        tomorrow_start_utc = tomorrow_local.astimezone(UTC)
         tomorrow_available = any(
-            datetime.fromisoformat(s["valid_from"].replace("Z", "+00:00"))
-            >= tomorrow_start_utc
+            datetime.fromisoformat(s["valid_from"]) >= tomorrow_start_utc
             for s in price_slots
         )
         write_json(
@@ -1001,9 +985,7 @@ def main() -> None:
         prev_month_last_day = now_local.replace(
             day=1, hour=0, minute=0, second=0, microsecond=0
         ) - timedelta(days=1)
-        prev_month_start_utc = prev_month_last_day.replace(day=1).astimezone(
-            timezone.utc
-        )
+        prev_month_start_utc = prev_month_last_day.replace(day=1).astimezone(UTC)
         cutoff_30d_utc = now - timedelta(days=30)
         history_start_utc = min(cutoff_30d_utc, prev_month_start_utc)
         history_hours = int((now - history_start_utc).total_seconds() // 3600) + 1
@@ -1025,8 +1007,7 @@ def main() -> None:
         consumption_30d = [
             s
             for s in consumption_hist
-            if datetime.fromisoformat(s["interval_start"].replace("Z", "+00:00"))
-            >= cutoff_30d_utc
+            if datetime.fromisoformat(s["interval_start"]) >= cutoff_30d_utc
         ]
 
         days_30d = build_daily(consumption_30d, prices_map)
