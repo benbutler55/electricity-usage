@@ -58,8 +58,8 @@ export interface HeatmapCell {
   hour: number         // 0-23
   day_of_week: number  // 0=Monday, 6=Sunday
   avg_price_inc_vat: number  // p/kWh
-  avg_cost_pence: number
-  avg_kwh: number
+  avg_cost_pence: number     // avg pence per 30-min slot
+  avg_kwh: number            // avg kWh per 30-min slot
   sample_count: number
 }
 
@@ -67,6 +67,15 @@ export interface HeatmapData {
   fetched_at: string
   basis_days: number
   cells: HeatmapCell[]
+}
+
+export interface BatteryBacktest {
+  basis_days: number
+  agile_avg_daily_pence: number
+  agile_monthly_pence: number
+  agile_avg_kwh: number
+  cosy_avg_daily_pence?: number | null
+  cosy_monthly_pence?: number | null
 }
 
 export interface BatteryProduct {
@@ -82,6 +91,7 @@ export interface BatteryProduct {
   whole_home: boolean
   url: string
   notes: string
+  backtest_30d?: BatteryBacktest | null
 }
 
 export interface BatteryCatalog {
@@ -103,11 +113,19 @@ export interface TariffEntry {
   id: string           // 'go' | 'cosy' | 'flux' | 'flexible'
   name: string
   product_slug: string
-  slots: PriceSlot[]   // same shape as prices.json slots
+  slots: PriceSlot[]   // recent 72h + tomorrow slots for visual band rendering
+  standing_charge_per_day?: number | null
+  est_30d_cost_pence?: number | null
+  est_30d_unit_pence?: number | null
+  delta_vs_agile_pence?: number | null
+  matched_slots?: number
 }
 
 export interface TariffComparisonData {
   fetched_at: string
   region: string
+  basis_days?: number
+  agile_30d_cost_pence?: number | null
+  agile_standing_charge_per_day?: number | null
   tariffs: TariffEntry[]
 }

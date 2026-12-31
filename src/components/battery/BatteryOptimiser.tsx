@@ -1,12 +1,22 @@
 import { useState } from 'react'
 import { usePrices } from '../../hooks/usePrices'
 import { useData } from '../../hooks/useData'
+import { useNow } from '../../hooks/useNow'
 import type { HeatmapData, BatteryCatalog, BatteryProduct, TariffComparisonData } from '../../types/data'
 import { LoadingSpinner } from '../shared/LoadingSpinner'
 import { ErrorBanner } from '../shared/ErrorBanner'
 import { formatTime, penceToPounds, londonDayBoundsMs } from '../../lib/formatters'
 import { tierColour } from '../../lib/priceColour'
-import { scheduleSlots, comparisonSavings, representativeComparisonDay, sliceToDay, expandToHalfHours, peakDemandKw, assessOutputPower, ROUND_TRIP_EFFICIENCY } from '../../lib/agileZones'
+import {
+  scheduleSlots,
+  comparisonSavings,
+  representativeComparisonDay,
+  sliceToDay,
+  expandToHalfHours,
+  peakDemandKw,
+  assessOutputPower,
+  ROUND_TRIP_EFFICIENCY,
+} from '../../lib/agileZones'
 import type { ScheduledSlot } from '../../lib/agileZones'
 
 const ACTION_COLOUR: Record<string, string> = {
@@ -40,10 +50,10 @@ function groupConsecutive(scheduled: ReturnType<typeof scheduleSlots>, action: s
 
 /**
  * Price timeline + charge/discharge window lists for one tariff's schedule.
- * Rendered once per tariff (Agile, Cosy) so both look identical — the schedule is
- * already normalised to half-hour slots upstream, so this stays tariff-agnostic.
+ * Supports hover and tap inspection for each half-hour bar.
  */
 function ScheduleView({ title, scheduled }: { title: string; scheduled: ScheduledSlot[] }) {
+  const [activeIdx, setActiveIdx] = useState<number | null>(null)
   const chargeGroups = groupConsecutive(scheduled, 'charge')
   const dischargeGroups = groupConsecutive(scheduled, 'discharge')
 
@@ -51,20 +61,43 @@ function ScheduleView({ title, scheduled }: { title: string; scheduled: Schedule
   const minP = prices.length ? Math.min(...prices) : 0
   const maxP = prices.length ? Math.max(...prices) : 1
   const priceRange = maxP - minP || 1
+  const activeSlot = activeIdx !== null ? scheduled[activeIdx] : null
 
   return (
     <div className="mb-6">
-      <p className="text-xs font-semibold text-slate-300 uppercase tracking-wide mb-2">{title}</p>
+      <div className="flex items-center justify-between gap-2 mb-2 min-h-[20px]">
+        <p className="text-xs font-semibold text-slate-300 uppercase tracking-wide">{title}</p>
+        {activeSlot && (
+          <span className="text-xs text-slate-300 tabular-nums">
+            {formatTime(activeSlot.slot.valid_from)}–{formatTime(activeSlot.slot.valid_to)} ·{' '}
+            <strong>{activeSlot.slot.value_inc_vat.toFixed(1)}p</strong> · {ACTION_LABEL[activeSlot.action]}
+          </span>
+        )}
+      </div>
 
       {/* Price timeline */}
-      <div className="mb-4">
+      <div className="mb-4" onMouseLeave={() => setActiveIdx(null)}>
         <div className="flex gap-0.5 h-16 items-end">
           {scheduled.map(({ slot, action }, i) => {
             const heightPct = 20 + ((slot.value_inc_vat - minP) / priceRange) * 80
             const colour = action !== 'normal' ? ACTION_COLOUR[action] : tierColour(slot.value_inc_vat)
+            const isHovered = activeIdx === i
             return (
-              <div key={i} className="flex-1 rounded-sm cursor-default"
-                style={{ height: `${heightPct}%`, backgroundColor: colour, opacity: action === 'normal' ? 0.4 : 0.9 }}
+              <button
+                key={i}
+                type="button"
+                aria-label={`${formatTime(slot.valid_from)} ${slot.value_inc_vat.toFixed(1)}p ${ACTION_LABEL[action]}`}
+                className={`flex-1 rounded-sm cursor-pointer transition-opacity focus:outline-none ${
+                  isHovered ? 'ring-1 ring-white' : ''
+                }`}
+                style={{
+                  height: `${heightPct}%`,
+                  backgroundColor: colour,
+                  opacity: isHovered ? 1 : action === 'normal' ? 0.4 : 0.9,
+                }}
+                onMouseEnter={() => setActiveIdx(i)}
+                onFocus={() => setActiveIdx(i)}
+                onClick={() => setActiveIdx(prev => (prev === i ? null : i))}
                 title={`${formatTime(slot.valid_from)} · ${slot.value_inc_vat.toFixed(1)}p · ${ACTION_LABEL[action]}`}
               />
             )
@@ -78,7 +111,7 @@ function ScheduleView({ title, scheduled }: { title: string; scheduled: Schedule
         </div>
       </div>
 
-      <div className="flex gap-4 mb-5 text-xs text-slate-400">
+      <div className="flex gap-4 mb-5 text-xs text-slate-400 flex-wrap">
         <span className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-sm bg-green-500" /> Charge window</span>
         <span className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-sm bg-red-500" /> Discharge window</span>
         <span className="flex items-center gap-1.5"><span className="w-3 h-3 rounded-sm bg-slate-600" /> Grid as normal</span>
@@ -92,8 +125,8 @@ function ScheduleView({ title, scheduled }: { title: string; scheduled: Schedule
             ? <p className="text-xs text-slate-500">No data</p>
             : chargeGroups.map((g, i) => (
               <div key={i} className="flex justify-between items-center py-1.5 border-b border-slate-700/50">
-                <span className="text-sm text-slate-300">{formatTime(g.from)} – {formatTime(g.to)}</span>
-                <span className="text-sm font-semibold text-green-400">{g.avgPrice.toFixed(1)}p/kWh</span>
+                <span className="text-sm text-slate-300 tabular-nums">{formatTime(g.from)} – {formatTime(g.to)}</span>
+                <span className="text-sm font-semibold text-green-400 tabular-nums">{g.avgPrice.toFixed(1)}p/kWh</span>
               </div>
             ))}
         </div>
@@ -103,8 +136,8 @@ function ScheduleView({ title, scheduled }: { title: string; scheduled: Schedule
             ? <p className="text-xs text-slate-500">No data</p>
             : dischargeGroups.map((g, i) => (
               <div key={i} className="flex justify-between items-center py-1.5 border-b border-slate-700/50">
-                <span className="text-sm text-slate-300">{formatTime(g.from)} – {formatTime(g.to)}</span>
-                <span className="text-sm font-semibold text-red-400">{g.avgPrice.toFixed(1)}p/kWh</span>
+                <span className="text-sm text-slate-300 tabular-nums">{formatTime(g.from)} – {formatTime(g.to)}</span>
+                <span className="text-sm font-semibold text-red-400 tabular-nums">{g.avgPrice.toFixed(1)}p/kWh</span>
               </div>
             ))}
         </div>
@@ -118,60 +151,85 @@ export function BatteryOptimiser() {
   const { data: heatmap } = useData<HeatmapData>('./data/heatmap.json')
   const { data: catalog } = useData<BatteryCatalog>('./data/batteries.json')
   const { data: tariffComparison } = useData<TariffComparisonData>('./data/tariff_comparison.json')
+  const now = useNow(60_000)
   const [selectedId, setSelectedId] = useState('givenergy-all-in-one')
 
-  if (loading) return <LoadingSpinner />
+  if (loading) return <LoadingSpinner heightClass="h-96" />
   if (error || !prices) return <ErrorBanner />
 
-  const now = new Date()
+  const nowMs = now.getTime()
   const tomorrowStartMs = londonDayBoundsMs(now, 1).startMs
 
   const tomorrowSlots = prices.slots.filter(s => new Date(s.valid_from).getTime() >= tomorrowStartMs)
-  const todayRemaining = prices.slots.filter(s => new Date(s.valid_from) >= now)
+  const todayRemaining = prices.slots.filter(s => new Date(s.valid_from).getTime() >= nowMs)
   const targetSlots = tomorrowSlots.length >= 24 ? tomorrowSlots : todayRemaining
   const usingTomorrow = tomorrowSlots.length >= 24
 
   const batteries: BatteryProduct[] = catalog?.batteries ?? []
   const selected = batteries.find(b => b.id === selectedId) ?? batteries[0]
 
-  // Can the selected battery's continuous discharge power cover this home's
-  // busiest expensive-rate hour (the load it would actually discharge into)?
-  // If not, the saving above is optimistic — the shortfall is still imported
-  // at the peak rate.
   const peakKw = peakDemandKw(heatmap?.cells)
   const outputVerdict = selected ? assessOutputPower(selected.output_kw, peakKw) : null
 
-  // Compared against Agile: Octopus Cosy — eligible for electric-boiler / storage-heater
-  // homes (unlike Octopus Go, which needs an EV/smart charger). The purpose-built
-  // storage-heater tariff (Snug Octopus) has no public API product code and is currently
-  // unavailable, so Cosy is the closest live comparator for this home.
   const cosySlotsRaw = tariffComparison?.tariffs.find(t => t.id === 'cosy')?.slots ?? []
-
-  // Savings are scored over one stable, fully-covered day so the comparison is
-  // apples-to-apples across tariffs and never collapses to £0.00 on a partial
-  // day (e.g. before tomorrow's Agile prices publish).  comparisonSavings slices
-  // each tariff to this shared window (clipping Cosy's multi-hour rate periods).
   const cmpWindow = representativeComparisonDay(prices.slots)
 
-  // Compute savings for all batteries (for comparison table)
-  const allSavings = batteries.map(b => ({
-    battery: b,
-    savings: comparisonSavings(prices.slots, cmpWindow, b.kwh, heatmap?.cells, b.charge_rate_kw, b.efficiency, b.output_kw),
-    cosySavings: cosySlotsRaw.length > 0
+  // Compute representative-day savings as fallback + for charge/discharge rate details;
+  // prefer 30-day actual backtest (`b.backtest_30d`) for monthly saving & payback when present.
+  const allSavings = batteries.map(b => {
+    const repSavings = comparisonSavings(
+      prices.slots,
+      cmpWindow,
+      b.kwh,
+      heatmap?.cells,
+      b.charge_rate_kw,
+      b.efficiency,
+      b.output_kw,
+    )
+    const repCosy = cosySlotsRaw.length > 0
       ? comparisonSavings(cosySlotsRaw, cmpWindow, b.kwh, heatmap?.cells, b.charge_rate_kw, b.efficiency, b.output_kw)
-      : null,
-  }))
+      : null
+    const bt = b.backtest_30d ?? null
+    const dailyPence = bt ? bt.agile_avg_daily_pence : repSavings.dailyPence
+    const monthlyPence = bt ? bt.agile_monthly_pence : repSavings.monthlyPence
+    const effectiveKwh = bt ? bt.agile_avg_kwh : repSavings.effectiveKwh
+    const cosyMonthlyPence = bt?.cosy_monthly_pence != null
+      ? bt.cosy_monthly_pence
+      : (repCosy ? repCosy.monthlyPence : null)
+    const totalCost = b.price_gbp + b.install_gbp
+    const paybackYears = monthlyPence > 0 ? totalCost / (monthlyPence / 100) / 12 : null
+    const cosyPaybackYears = cosyMonthlyPence && cosyMonthlyPence > 0
+      ? totalCost / (cosyMonthlyPence / 100) / 12
+      : null
+    return {
+      battery: b,
+      repSavings,
+      backtestDays: bt?.basis_days ?? null,
+      dailyPence,
+      monthlyPence,
+      effectiveKwh,
+      cosyMonthlyPence,
+      paybackYears,
+      cosyPaybackYears,
+    }
+  })
 
-  const selectedSavings = allSavings.find(s => s.battery.id === selectedId)?.savings
-    ?? comparisonSavings(prices.slots, cmpWindow, selected?.kwh ?? 5, heatmap?.cells, selected?.charge_rate_kw, selected?.efficiency, selected?.output_kw)
+  const hasBacktest = allSavings.some(r => r.backtestDays !== null)
+  const backtestDays = allSavings.find(r => r.backtestDays !== null)?.backtestDays ?? null
+
+  const bestWholeHomeId = allSavings
+    .filter(r => r.battery.whole_home && r.paybackYears !== null)
+    .reduce<(typeof allSavings)[number] | null>(
+      (best, r) => (!best || (r.paybackYears! < best.paybackYears!) ? r : best),
+      null,
+    )?.battery.id ?? null
+
+  const selectedRow = allSavings.find(s => s.battery.id === selected?.id) ?? null
 
   const scheduled = selected
     ? scheduleSlots(targetSlots, selected.kwh, selected.charge_rate_kw, selected.efficiency, heatmap?.cells, selected.output_kw)
     : []
 
-  // Cosy schedule, over the SAME window as Agile so the two timelines line up.
-  // Cosy's coarse multi-hour rate periods are clipped to the window then expanded
-  // onto a 30-min grid, so it flows through scheduleSlots exactly like Agile.
   const winStart = targetSlots.length ? new Date(targetSlots[0].valid_from).getTime() : 0
   const winEnd = targetSlots.length ? new Date(targetSlots[targetSlots.length - 1].valid_to).getTime() : 0
   const cosyTarget = selected && cosySlotsRaw.length
@@ -186,27 +244,42 @@ export function BatteryOptimiser() {
       {/* Header */}
       <div className="flex items-start justify-between mb-4 flex-wrap gap-2">
         <div>
-          <h2 className="text-sm font-medium text-slate-400 uppercase tracking-wide">Battery Optimiser</h2>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-sm font-medium text-slate-400 uppercase tracking-wide">Battery Optimiser</h2>
+            {hasBacktest && backtestDays && (
+              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300">
+                {backtestDays}-DAY BACKTEST
+              </span>
+            )}
+          </div>
           <p className="text-xs text-slate-500 mt-0.5">
             {usingTomorrow ? "Tomorrow's schedule" : "Today's remaining prices"}
-            {' · '}{targetSlots.length} slots · {catalog ? `prices verified ${catalog.prices_verified}` : ''}
+            {' · '}{targetSlots.length} slots{catalog ? ` · prices verified ${catalog.prices_verified}` : ''}
           </p>
         </div>
       </div>
 
-      {/* Product selector — grouped: whole-home options first, portable kept for comparison */}
+      {/* Product selector */}
       {batteries.length > 0 && (() => {
         const renderBtn = (b: BatteryProduct) => (
           <button
             key={b.id}
+            type="button"
             onClick={() => setSelectedId(b.id)}
-            className={`px-3 py-2 rounded-lg text-xs font-medium transition-colors text-left ${
+            className={`px-3 py-2 rounded-lg text-xs font-medium transition-colors text-left cursor-pointer focus:outline-none focus:ring-2 focus:ring-indigo-400 ${
               selectedId === b.id
                 ? 'bg-indigo-600 text-white'
                 : 'bg-slate-700 text-slate-300 hover:bg-slate-600'
             }`}
           >
-            <div>{b.name}</div>
+            <div className="flex items-center gap-1.5">
+              <span>{b.name}</span>
+              {b.id === bestWholeHomeId && (
+                <span className="text-[9px] px-1 py-0.5 rounded bg-green-500/20 text-green-300 font-semibold">
+                  BEST ROI
+                </span>
+              )}
+            </div>
             <div className={`font-normal ${selectedId === b.id ? 'text-indigo-200' : 'text-slate-400'}`}>
               {b.kwh} kWh · {b.output_kw} kW · {b.plug_in ? '13A plug' : 'installed'}
             </div>
@@ -248,29 +321,29 @@ export function BatteryOptimiser() {
           <div className="flex gap-6 text-right flex-wrap">
             <div>
               <p className="text-xs text-slate-500">Battery</p>
-              <p className="text-base font-bold text-slate-200">{penceToPounds(selected.price_gbp * 100)}</p>
+              <p className="text-base font-bold text-slate-200 tabular-nums">{penceToPounds(selected.price_gbp * 100)}</p>
             </div>
             {selected.install_gbp > 0 && (
               <div>
                 <p className="text-xs text-slate-500">+ Installation</p>
-                <p className="text-base font-bold text-slate-400">~{penceToPounds(selected.install_gbp * 100)}</p>
+                <p className="text-base font-bold text-slate-400 tabular-nums">~{penceToPounds(selected.install_gbp * 100)}</p>
               </div>
             )}
             <div>
               <p className="text-xs text-slate-500">Output</p>
-              <p className={`text-base font-bold ${outputVerdict && !outputVerdict.sufficient ? 'text-amber-400' : 'text-slate-200'}`}>
+              <p className={`text-base font-bold tabular-nums ${outputVerdict && !outputVerdict.sufficient ? 'text-amber-400' : 'text-slate-200'}`}>
                 {selected.output_kw} kW
               </p>
             </div>
             <div>
               <p className="text-xs text-slate-500">Total</p>
-              <p className="text-base font-bold text-slate-100">{penceToPounds((selected.price_gbp + selected.install_gbp) * 100)}</p>
+              <p className="text-base font-bold text-slate-100 tabular-nums">{penceToPounds((selected.price_gbp + selected.install_gbp) * 100)}</p>
             </div>
           </div>
         </div>
       )}
 
-      {/* Discharge-power warning: battery can't cover the home's peak load */}
+      {/* Discharge-power warning */}
       {outputVerdict && !outputVerdict.sufficient && outputVerdict.message && (
         <div className="mb-5 px-3 py-2 bg-amber-900/20 border border-amber-800/40 rounded-lg text-xs text-amber-400">
           ⚠ {outputVerdict.message}
@@ -278,59 +351,66 @@ export function BatteryOptimiser() {
       )}
 
       {/* Savings stats */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">
-        <div className="bg-slate-900/50 rounded-lg p-3">
-          <p className="text-xs text-slate-500 mb-1">Avg charge price</p>
-          <p className="text-lg font-bold text-green-400">{selectedSavings.avgChargePence.toFixed(1)}p</p>
-          <p className="text-xs text-slate-500">{selectedSavings.chargeSlotCount} slots</p>
-        </div>
-        <div className="bg-slate-900/50 rounded-lg p-3">
-          <p className="text-xs text-slate-500 mb-1">Avg avoided rate</p>
-          <p className="text-lg font-bold text-red-400">{selectedSavings.avgDischargePence.toFixed(1)}p</p>
-          <p className="text-xs text-slate-500">during discharge</p>
-        </div>
-        <div className="bg-slate-900/50 rounded-lg p-3">
-          <p className="text-xs text-slate-500 mb-1">Est. daily saving</p>
-          <p className="text-lg font-bold text-indigo-400">{penceToPounds(selectedSavings.dailyPence)}</p>
-          {selectedSavings.isConsumptionLimited ? (
-            <>
-              <p className="text-xs text-amber-500">{selectedSavings.effectiveKwh.toFixed(1)} kWh shifted</p>
-              <p className="text-xs text-slate-500">max {penceToPounds(selectedSavings.theoreticalDailyPence)}</p>
-            </>
-          ) : (
-            <p className="text-xs text-slate-500">{selectedSavings.effectiveKwh.toFixed(1)} kWh shifted</p>
-          )}
-        </div>
-        <div className="bg-slate-900/50 rounded-lg p-3">
-          <p className="text-xs text-slate-500 mb-1">Est. monthly saving</p>
-          <p className="text-lg font-bold text-indigo-300">{penceToPounds(selectedSavings.monthlyPence)}</p>
-          {selectedSavings.isConsumptionLimited && (
-            <p className="text-xs text-slate-500">max {penceToPounds(selectedSavings.theoreticalDailyPence * 30)}</p>
-          )}
-          {selected && selectedSavings.monthlyPence > 0 && (
-            <p className="text-xs text-slate-500">
-              payback {((selected.price_gbp + selected.install_gbp) / (selectedSavings.monthlyPence / 100) / 12).toFixed(1)} yrs
+      {selectedRow && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-5">
+          <div className="bg-slate-900/50 rounded-lg p-3">
+            <p className="text-xs text-slate-500 mb-1">Avg charge price</p>
+            <p className="text-lg font-bold text-green-400 tabular-nums">{selectedRow.repSavings.avgChargePence.toFixed(1)}p</p>
+            <p className="text-xs text-slate-500">{selectedRow.repSavings.chargeSlotCount} slots (today/tmrw)</p>
+          </div>
+          <div className="bg-slate-900/50 rounded-lg p-3">
+            <p className="text-xs text-slate-500 mb-1">Avg avoided rate</p>
+            <p className="text-lg font-bold text-red-400 tabular-nums">{selectedRow.repSavings.avgDischargePence.toFixed(1)}p</p>
+            <p className="text-xs text-slate-500">during discharge</p>
+          </div>
+          <div className="bg-slate-900/50 rounded-lg p-3">
+            <p className="text-xs text-slate-500 mb-1">
+              {selectedRow.backtestDays ? `Avg daily (${selectedRow.backtestDays}d)` : 'Est. daily saving'}
             </p>
-          )}
+            <p className="text-lg font-bold text-indigo-400 tabular-nums">{penceToPounds(selectedRow.dailyPence)}</p>
+            {selectedRow.repSavings.isConsumptionLimited ? (
+              <>
+                <p className="text-xs text-amber-500">{selectedRow.effectiveKwh.toFixed(1)} kWh/day shifted</p>
+                {!selectedRow.backtestDays && (
+                  <p className="text-xs text-slate-500">max {penceToPounds(selectedRow.repSavings.theoreticalDailyPence)}</p>
+                )}
+              </>
+            ) : (
+              <p className="text-xs text-slate-500">{selectedRow.effectiveKwh.toFixed(1)} kWh/day shifted</p>
+            )}
+          </div>
+          <div className="bg-slate-900/50 rounded-lg p-3">
+            <p className="text-xs text-slate-500 mb-1">
+              {selectedRow.backtestDays ? 'Backtested / mo' : 'Est. monthly saving'}
+            </p>
+            <p className="text-lg font-bold text-indigo-300 tabular-nums">{penceToPounds(selectedRow.monthlyPence)}</p>
+            {selectedRow.paybackYears !== null && (
+              <p className="text-xs text-slate-500">
+                payback {selectedRow.paybackYears.toFixed(1)} yrs
+              </p>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
-      {selectedSavings.isConsumptionLimited && (
+      {selectedRow && selectedRow.repSavings.isConsumptionLimited && (
         <div className="mb-4 px-3 py-2 bg-amber-900/20 border border-amber-800/40 rounded-lg text-xs text-amber-400">
-          Saving capped at ~{selectedSavings.effectiveKwh.toFixed(1)} kWh/day by typical peak consumption (less than this battery&apos;s capacity).
+          Saving capped at ~{selectedRow.effectiveKwh.toFixed(1)} kWh/day by typical peak consumption (less than this battery&apos;s capacity).
           A smaller battery may offer faster payback — shiftable appliances are always cheaper run directly during cheap slots than cycled through a battery.
         </div>
       )}
 
-      {/* Per-tariff schedule: timeline + charge/discharge windows */}
-      <p className="text-xs text-slate-500 mb-2">Price timeline (charge / discharge windows)</p>
+      {/* Per-tariff schedule */}
+      <p className="text-xs text-slate-500 mb-2">Price timeline (charge / discharge windows — hover or tap a bar)</p>
       <ScheduleView title="Agile" scheduled={scheduled} />
       {cosyScheduled.length > 0 && <ScheduleView title="Octopus Cosy" scheduled={cosyScheduled} />}
 
       {/* Comparison table */}
       {batteries.length > 0 && (
         <div>
-          <p className="text-xs font-medium text-slate-400 uppercase tracking-wide mb-3">All battery options compared</p>
+          <p className="text-xs font-medium text-slate-400 uppercase tracking-wide mb-3">
+            All battery options compared {hasBacktest && backtestDays ? `(${backtestDays}-day actual usage backtest)` : ''}
+          </p>
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
               <thead>
@@ -339,7 +419,7 @@ export function BatteryOptimiser() {
                   <th className="text-right pb-2 font-medium">kWh</th>
                   <th className="text-right pb-2 font-medium">Price</th>
                   <th className="text-right pb-2 font-medium">+Install</th>
-                  <th className="text-right pb-2 font-medium">Monthly saving</th>
+                  <th className="text-right pb-2 font-medium">Agile/mo</th>
                   <th className="text-right pb-2 font-medium">Payback</th>
                   <th className="text-right pb-2 font-medium">Cosy/mo</th>
                   <th className="text-right pb-2 font-medium">Payback (Cosy)</th>
@@ -349,37 +429,37 @@ export function BatteryOptimiser() {
               <tbody>
                 {(() => {
                   const renderRow = (row: (typeof allSavings)[number]) => {
-                    const { battery: b, savings: s, cosySavings: gs } = row
-                    const total = b.price_gbp + b.install_gbp
-                    const monthlyGbp = s.monthlyPence / 100
-                    const paybackYears = monthlyGbp > 0 ? (total / monthlyGbp / 12).toFixed(1) : '—'
-                    const cosyMonthlyGbp = gs ? gs.monthlyPence / 100 : null
-                    const cosyPaybackYears = cosyMonthlyGbp && cosyMonthlyGbp > 0
-                      ? (total / cosyMonthlyGbp / 12).toFixed(1)
-                      : null
+                    const { battery: b, repSavings, monthlyPence, cosyMonthlyPence, paybackYears, cosyPaybackYears } = row
                     const isSelected = b.id === selectedId
                     return (
                       <tr
                         key={b.id}
+                        tabIndex={0}
                         onClick={() => setSelectedId(b.id)}
-                        className={`border-b border-slate-700/50 cursor-pointer transition-colors ${
-                          isSelected ? 'text-slate-100' : 'text-slate-400 hover:text-slate-300'
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            setSelectedId(b.id)
+                          }
+                        }}
+                        className={`border-b border-slate-700/50 cursor-pointer transition-colors focus:outline-none focus:bg-slate-700/40 ${
+                          isSelected ? 'text-slate-100 bg-slate-700/20' : 'text-slate-400 hover:text-slate-300'
                         }`}
                       >
                         <td className="py-2 pr-4">
                           <span className={`font-medium ${isSelected ? 'text-indigo-400' : ''}`}>{b.name}</span>
-                          {s.isConsumptionLimited && <span className="ml-1 text-amber-500">†</span>}
+                          {repSavings.isConsumptionLimited && <span className="ml-1 text-amber-500">†</span>}
                         </td>
-                        <td className="text-right py-2">{b.kwh}</td>
-                        <td className="text-right py-2">{penceToPounds(b.price_gbp * 100)}</td>
-                        <td className="text-right py-2">{b.install_gbp ? `~${penceToPounds(b.install_gbp * 100)}` : '—'}</td>
-                        <td className="text-right py-2 text-indigo-400 font-semibold">{penceToPounds(s.monthlyPence)}</td>
-                        <td className="text-right py-2">{paybackYears} yrs</td>
-                        <td className="text-right py-2 text-purple-400">
-                          {gs ? penceToPounds(gs.monthlyPence) : '—'}
+                        <td className="text-right py-2 tabular-nums">{b.kwh}</td>
+                        <td className="text-right py-2 tabular-nums">{penceToPounds(b.price_gbp * 100)}</td>
+                        <td className="text-right py-2 tabular-nums">{b.install_gbp ? `~${penceToPounds(b.install_gbp * 100)}` : '—'}</td>
+                        <td className="text-right py-2 text-indigo-400 font-semibold tabular-nums">{penceToPounds(monthlyPence)}</td>
+                        <td className="text-right py-2 tabular-nums">{paybackYears !== null ? `${paybackYears.toFixed(1)} yrs` : '—'}</td>
+                        <td className="text-right py-2 text-purple-400 tabular-nums">
+                          {cosyMonthlyPence !== null ? penceToPounds(cosyMonthlyPence) : '—'}
                         </td>
-                        <td className="text-right py-2 text-slate-500">
-                          {cosyPaybackYears ? `${cosyPaybackYears} yrs` : '—'}
+                        <td className="text-right py-2 text-slate-500 tabular-nums">
+                          {cosyPaybackYears !== null ? `${cosyPaybackYears.toFixed(1)} yrs` : '—'}
                         </td>
                         <td className="text-right py-2">{b.plug_in ? '🔌 plug-in' : '🔧 installed'}</td>
                       </tr>
@@ -407,7 +487,9 @@ export function BatteryOptimiser() {
             </table>
             <p className="text-xs text-slate-600 mt-2">
               † saving capped at your typical peak-hour consumption (less than battery capacity) · click row to select.
-              Agile &amp; Cosy savings modelled over one representative full day so they stay comparable.
+              {hasBacktest && backtestDays
+                ? ` Monthly savings & payback averaged across ${backtestDays} complete days of actual meter data and historical Agile/Cosy prices.`
+                : ' Agile & Cosy savings modelled over one representative full day so they stay comparable.'}
             </p>
           </div>
         </div>

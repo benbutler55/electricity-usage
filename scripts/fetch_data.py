@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from octopus_client import OctopusClient  # noqa: E402  (path set above)
 
+from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -559,51 +560,341 @@ def discover_comparison_tariffs(client: OctopusClient) -> list[dict]:
     return resolved
 
 
-def fetch_tariff_comparison(client: OctopusClient, region: str) -> list[dict]:
+def _parse_ts(ts: str) -> float:
+    return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+
+
+def _build_rate_lookup(
+    slots: list[dict],
+) -> tuple[list[float], list[tuple[float, float, float]]]:
+    """Build a binary-searchable interval table [(start, end, price), ...] sorted by start."""
+    intervals: list[tuple[float, float, float]] = []
+    for s in slots:
+        vf = s.get("valid_from")
+        if not vf:
+            continue
+        start = _parse_ts(vf)
+        vt = s.get("valid_to")
+        end = _parse_ts(vt) if vt else float("inf")
+        intervals.append((start, end, float(s["value_inc_vat"])))
+    intervals.sort(key=lambda x: x[0])
+    starts = [x[0] for x in intervals]
+    return starts, intervals
+
+
+def _lookup_rate(
+    starts: list[float], intervals: list[tuple[float, float, float]], ts: float
+) -> float | None:
+    """Return the active unit rate at timestamp `ts`, or None if uncovered."""
+    idx = bisect_right(starts, ts) - 1
+    if idx >= 0:
+        start, end, price = intervals[idx]
+        if start <= ts < end:
+            return price
+    return None
+
+
+def simulate_tariff_30d_cost(
+    consumption_30d: list[dict],
+    rate_slots: list[dict],
+    sc_per_day: float,
+) -> dict | None:
+    """Replay actual 30-day half-hourly consumption against a tariff's rates + standing charge."""
+    if not consumption_30d or not rate_slots:
+        return None
+    starts, intervals = _build_rate_lookup(rate_slots)
+    unit_pence = 0.0
+    matched = 0
+    for c in consumption_30d:
+        ts = _parse_ts(c["interval_start"])
+        price = _lookup_rate(starts, intervals, ts)
+        if price is None:
+            continue
+        unit_pence += c["consumption"] * price
+        matched += 1
+    if matched == 0:
+        return None
+    matched_days = matched / 48.0
+    total_pence = unit_pence + sc_per_day * matched_days
+    return {
+        "est_30d_unit_pence": round(unit_pence, 2),
+        "est_30d_cost_pence": round(total_pence, 2),
+        "matched_slots": matched,
+    }
+
+
+def _simulate_battery_day(
+    day_prices: list[tuple[float, float]],
+    day_consumption: dict[float, float],
+    capacity_kwh: float,
+    charge_rate_kw: float,
+    output_kw: float,
+    efficiency: float,
+) -> tuple[float, float]:
+    """Run one day's SoC + look-ahead priority-gate battery simulation."""
+    if not day_prices or capacity_kwh <= 0:
+        return 0.0, 0.0
+
+    dur = 0.5
+    asc = sorted(day_prices, key=lambda x: x[1])
+    cum = 0.0
+    cost_num = 0.0
+    energy_den = 0.0
+    last_idx = 0
+    for i, (_, price) in enumerate(asc):
+        avail = charge_rate_kw * dur
+        used = min(avail, max(0.0, capacity_kwh - cum))
+        if used <= 0:
+            break
+        cost_num += used * price
+        energy_den += used
+        cum += used
+        last_idx = i
+        if cum >= capacity_kwh - 1e-9:
+            break
+    avg_charge = cost_num / energy_den if energy_den > 0 else asc[0][1]
+    max_charge_price = asc[min(last_idx + 1, len(asc) - 1)][1]
+    break_even = avg_charge / efficiency
+
+    eligible_indices = {i for i, (_, p) in enumerate(day_prices) if p > break_even}
+
+    soc = 0.0
+    charge_kwh = 0.0
+    charge_cost = 0.0
+    dis_kwh = 0.0
+    dis_saving = 0.0
+
+    for i, (ts, p) in enumerate(day_prices):
+        charge_energy = charge_rate_kw * dur
+        discharge_energy = output_kw * dur
+
+        if p <= max_charge_price and soc < capacity_kwh - 1e-6:
+            kwh = min(charge_energy, capacity_kwh - soc)
+            soc += kwh
+            charge_kwh += kwh
+            charge_cost += (kwh / efficiency) * p
+
+        if i in eligible_indices and soc > 1e-6:
+            remaining = sorted(
+                (
+                    day_prices[j][1]
+                    for j in range(i, len(day_prices))
+                    if j in eligible_indices
+                ),
+                reverse=True,
+            )
+            rem_cum = 0.0
+            cutoff = float("inf")
+            for rp in remaining:
+                if rem_cum >= soc:
+                    break
+                cutoff = rp
+                rem_cum += discharge_energy
+            if p >= cutoff:
+                load = day_consumption.get(ts, 0.0)
+                kwh = min(discharge_energy, soc, load)
+                if kwh > 0:
+                    soc = max(0.0, soc - kwh)
+                    dis_kwh += kwh
+                    dis_saving += kwh * p
+
+    allocated_charge = (
+        charge_cost * min(1.0, dis_kwh / charge_kwh) if charge_kwh > 0 else 0.0
+    )
+    return max(0.0, dis_saving - allocated_charge), dis_kwh
+
+
+def backtest_batteries_30d(
+    consumption_30d: list[dict],
+    agile_prices_map: dict[str, float],
+    cosy_rate_slots: list[dict] | None = None,
+) -> dict[str, dict]:
+    """Backtest every catalog battery across complete days in the last 30 days."""
+    if not consumption_30d or not agile_prices_map:
+        return {}
+
+    by_day_cons: dict[str, dict[float, float]] = defaultdict(dict)
+    by_day_agile: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for c in consumption_30d:
+        dt_utc = datetime.fromisoformat(
+            c["interval_start"].replace("Z", "+00:00")
+        ).astimezone(timezone.utc)
+        ts = dt_utc.timestamp()
+        day_key = dt_utc.astimezone(LONDON).strftime("%Y-%m-%d")
+        key = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        by_day_cons[day_key][ts] = c["consumption"]
+        if key in agile_prices_map:
+            by_day_agile[day_key].append((ts, agile_prices_map[key]))
+
+    complete_days = sorted(
+        d
+        for d, slots in by_day_agile.items()
+        if len(slots) >= _expected_slots_for_london_date(d)
+    )
+    if not complete_days:
+        return {}
+
+    for d in complete_days:
+        by_day_agile[d].sort(key=lambda x: x[0])
+
+    cosy_lookup = _build_rate_lookup(cosy_rate_slots) if cosy_rate_slots else None
+    by_day_cosy: dict[str, list[tuple[float, float]]] = {}
+    if cosy_lookup:
+        starts, intervals = cosy_lookup
+        for d in complete_days:
+            day_cosy = []
+            for ts, _ in by_day_agile[d]:
+                rate = _lookup_rate(starts, intervals, ts)
+                if rate is not None:
+                    day_cosy.append((ts, rate))
+            if len(day_cosy) >= _expected_slots_for_london_date(d):
+                by_day_cosy[d] = day_cosy
+
+    results: dict[str, dict] = {}
+    n_days = len(complete_days)
+    for b in BATTERY_CATALOG:
+        agile_totals = [
+            _simulate_battery_day(
+                by_day_agile[d],
+                by_day_cons[d],
+                b["kwh"],
+                b["charge_rate_kw"],
+                b["output_kw"],
+                b["efficiency"],
+            )
+            for d in complete_days
+        ]
+        avg_daily = sum(x[0] for x in agile_totals) / n_days
+        avg_kwh = sum(x[1] for x in agile_totals) / n_days
+
+        cosy_avg_daily: float | None = None
+        if by_day_cosy:
+            cosy_totals = [
+                _simulate_battery_day(
+                    by_day_cosy[d],
+                    by_day_cons[d],
+                    b["kwh"],
+                    b["charge_rate_kw"],
+                    b["output_kw"],
+                    b["efficiency"],
+                )
+                for d in by_day_cosy
+            ]
+            cosy_avg_daily = sum(x[0] for x in cosy_totals) / len(by_day_cosy)
+
+        results[b["id"]] = {
+            "basis_days": n_days,
+            "agile_avg_daily_pence": round(avg_daily, 2),
+            "agile_monthly_pence": round(avg_daily * 30, 2),
+            "agile_avg_kwh": round(avg_kwh, 2),
+            "cosy_avg_daily_pence": (
+                round(cosy_avg_daily, 2) if cosy_avg_daily is not None else None
+            ),
+            "cosy_monthly_pence": (
+                round(cosy_avg_daily * 30, 2) if cosy_avg_daily is not None else None
+            ),
+        }
+    return results
+
+
+def fetch_tariff_comparison(
+    client: OctopusClient,
+    region: str,
+    consumption_30d: list[dict] | None = None,
+    agile_30d_cost_pence: float | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Fetch comparison tariffs (72h+2d visual slots + 30d historical cost simulation)."""
     print("Fetching tariff comparison rates…")
     now = now_utc()
-    period_from = (now - timedelta(hours=72)).replace(minute=0, second=0, microsecond=0)
+    visual_from = (now - timedelta(hours=72)).replace(minute=0, second=0, microsecond=0)
+    history_from = (now - timedelta(days=30)).replace(minute=0, second=0, microsecond=0)
     period_to = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(
         days=2
     )
+    visual_from_ts = visual_from.timestamp()
 
     tariffs = []
+    cosy_30d_slots: list[dict] = []
     for t in discover_comparison_tariffs(client):
         tariff_code = f"E-1R-{t['product_slug']}-{region}"
         path = f"/products/{t['product_slug']}/electricity-tariffs/{tariff_code}/standard-unit-rates/"
         try:
-            slots = client.paginate(
+            all_slots = client.paginate(
                 path,
                 {
-                    "period_from": iso(period_from),
+                    "period_from": iso(history_from),
                     "period_to": iso(period_to),
                 },
                 authenticated=False,
             )
+            all_slots = sorted(all_slots, key=lambda s: s["valid_from"])
+            if t["id"] == "cosy":
+                cosy_30d_slots = all_slots
+
+            visual_slots = [
+                s
+                for s in all_slots
+                if (not s.get("valid_to")) or _parse_ts(s["valid_to"]) >= visual_from_ts
+            ]
+
+            sc = None
+            try:
+                sc = round(
+                    fetch_standing_charge(client, t["product_slug"], tariff_code), 4
+                )
+            except Exception as e:
+                print(
+                    f"  WARNING: could not fetch standing charge for {t['name']}: {e}",
+                    file=sys.stderr,
+                )
+
+            sim = (
+                simulate_tariff_30d_cost(consumption_30d or [], all_slots, sc or 0.0)
+                if consumption_30d
+                else None
+            )
+            delta = (
+                round(sim["est_30d_cost_pence"] - agile_30d_cost_pence, 2)
+                if sim is not None and agile_30d_cost_pence is not None
+                else None
+            )
+
             tariffs.append(
                 {
                     "id": t["id"],
                     "name": t["name"],
                     "product_slug": t["product_slug"],
-                    "slots": sorted(slots, key=lambda s: s["valid_from"]),
+                    "slots": visual_slots,
+                    "standing_charge_per_day": sc,
+                    "est_30d_cost_pence": sim["est_30d_cost_pence"] if sim else None,
+                    "est_30d_unit_pence": sim["est_30d_unit_pence"] if sim else None,
+                    "delta_vs_agile_pence": delta,
+                    "matched_slots": sim["matched_slots"] if sim else 0,
                 }
             )
-            print(f"  {t['name']}: {len(slots)} slots")
+            print(
+                f"  {t['name']}: {len(visual_slots)} visual slots ({len(all_slots)} total)"
+            )
         except Exception as e:
             print(
                 f"  WARNING: could not fetch {t['name']} ({tariff_code}): {e}",
                 file=sys.stderr,
             )
 
-    return tariffs
+    return tariffs, cosy_30d_slots
 
 
-def build_battery_catalog(fetched_at: str) -> dict:
+def build_battery_catalog(
+    fetched_at: str, backtests: dict[str, dict] | None = None
+) -> dict:
     # Prices are maintained manually here; update BATTERY_PRICES_VERIFIED when refreshing pricing
+    backtests = backtests or {}
     return {
         "generated_at": fetched_at,
         "prices_verified": BATTERY_PRICES_VERIFIED,
-        "batteries": BATTERY_CATALOG,
+        "batteries": [
+            {**b, "backtest_30d": backtests.get(b["id"])} for b in BATTERY_CATALOG
+        ],
     }
 
 
@@ -699,6 +990,8 @@ def main() -> None:
     except Exception as e:
         print(f"WARNING: could not fetch standing charge: {e}", file=sys.stderr)
 
+    consumption_30d: list[dict] = []
+    agile_30d_cost_pence: float | None = None
     try:
         # Fetch back to the 1st of the previous Europe/London calendar month (or
         # 30 days, whichever is earlier) so monthly.json always has a complete
@@ -740,6 +1033,19 @@ def main() -> None:
         days_all = build_daily(consumption_hist, prices_map)
         write_json("daily.json", {"fetched_at": fetched_at, "days": days_30d})
 
+        # Compute apples-to-apples 30-day Agile total (unit + SC over matched slots)
+        agile_matched = 0
+        agile_unit = 0.0
+        for c in consumption_30d:
+            p = prices_map.get(_utc_key(c["interval_start"]))
+            if p is not None:
+                agile_unit += c["consumption"] * p
+                agile_matched += 1
+        if agile_matched > 0:
+            agile_30d_cost_pence = round(
+                agile_unit + sc_per_day * (agile_matched / 48.0), 2
+            )
+
         write_json(
             "heatmap.json",
             {
@@ -761,21 +1067,39 @@ def main() -> None:
         print(f"WARNING: could not fetch 30d data: {e}", file=sys.stderr)
         critical_failures.append(f"30d history ({e})")
 
-    # Step 5: Tariff comparison rates for Go, Cosy, Flux, Flexible
+    # Step 5: Tariff comparison rates + 30-day cost simulation for Go, Cosy, Flux, Flexible
+    cosy_30d_slots: list[dict] = []
     try:
-        comparison_tariffs = fetch_tariff_comparison(client, account["region"])
+        comparison_tariffs, cosy_30d_slots = fetch_tariff_comparison(
+            client,
+            account["region"],
+            consumption_30d=consumption_30d,
+            agile_30d_cost_pence=agile_30d_cost_pence,
+        )
         write_json(
             "tariff_comparison.json",
             {
                 "fetched_at": fetched_at,
                 "region": account["region"],
+                "basis_days": 30,
+                "agile_30d_cost_pence": agile_30d_cost_pence,
+                "agile_standing_charge_per_day": round(sc_per_day, 4),
                 "tariffs": comparison_tariffs,
             },
         )
     except Exception as e:
         print(f"WARNING: could not fetch tariff comparison: {e}", file=sys.stderr)
 
-    write_json("batteries.json", build_battery_catalog(fetched_at))
+    # Step 6: 30-day battery backtest against actual consumption & historical prices
+    battery_backtests: dict[str, dict] = {}
+    try:
+        battery_backtests = backtest_batteries_30d(
+            consumption_30d, prices_map, cosy_rate_slots=cosy_30d_slots
+        )
+    except Exception as e:
+        print(f"WARNING: could not run 30d battery backtest: {e}", file=sys.stderr)
+
+    write_json("batteries.json", build_battery_catalog(fetched_at, battery_backtests))
 
     if critical_failures:
         print(

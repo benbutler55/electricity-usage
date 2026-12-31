@@ -268,3 +268,76 @@ def test_battery_catalog_uses_pinned_verification_date():
     cat = fd.build_battery_catalog("2026-12-31T00:00:00Z")
     assert cat["prices_verified"] == fd.BATTERY_PRICES_VERIFIED
     assert cat["prices_verified"] != "2026-12-31"
+
+
+def test_simulate_tariff_30d_cost_matches_multi_hour_rate_periods():
+    consumption = [
+        {"interval_start": "2026-12-01T01:00:00Z", "consumption": 2.0},
+        {"interval_start": "2026-12-01T17:00:00Z", "consumption": 1.0},
+    ]
+    rates = [
+        {
+            "valid_from": "2026-12-01T00:00:00Z",
+            "valid_to": "2026-12-01T05:00:00Z",
+            "value_inc_vat": 10.0,
+        },
+        {
+            "valid_from": "2026-12-01T05:00:00Z",
+            "valid_to": "2026-12-02T00:00:00Z",
+            "value_inc_vat": 30.0,
+        },
+    ]
+    sim = fd.simulate_tariff_30d_cost(consumption, rates, sc_per_day=48.0)
+    assert sim is not None
+    # Unit cost = 2*10 + 1*30 = 50p; SC for 2/48 day = 2p; total = 52p
+    assert sim["est_30d_unit_pence"] == pytest.approx(50.0)
+    assert sim["est_30d_cost_pence"] == pytest.approx(52.0)
+    assert sim["matched_slots"] == 2
+
+
+def test_backtest_batteries_30d_computes_savings_across_complete_days():
+    start = datetime(2026, 12, 10, 0, 0, tzinfo=timezone.utc)
+    consumption = []
+    agile_prices = {}
+    for i in range(48):
+        ts = (start + timedelta(minutes=30 * i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        hour = i // 2
+        consumption.append(
+            {"interval_start": ts, "consumption": 1.0 if 16 <= hour < 20 else 0.2}
+        )
+        agile_prices[ts] = 5.0 if hour < 5 else (35.0 if 16 <= hour < 20 else 20.0)
+
+    cosy_rates = [
+        {
+            "valid_from": "2026-12-10T00:00:00Z",
+            "valid_to": "2026-12-10T07:00:00Z",
+            "value_inc_vat": 12.0,
+        },
+        {
+            "valid_from": "2026-12-10T07:00:00Z",
+            "valid_to": "2026-12-10T16:00:00Z",
+            "value_inc_vat": 25.0,
+        },
+        {
+            "valid_from": "2026-12-10T16:00:00Z",
+            "valid_to": "2026-12-10T19:00:00Z",
+            "value_inc_vat": 40.0,
+        },
+        {
+            "valid_from": "2026-12-10T19:00:00Z",
+            "valid_to": "2026-12-11T00:00:00Z",
+            "value_inc_vat": 25.0,
+        },
+    ]
+
+    bt = fd.backtest_batteries_30d(
+        consumption, agile_prices, cosy_rate_slots=cosy_rates
+    )
+    assert "givenergy-all-in-one" in bt
+    g = bt["givenergy-all-in-one"]
+    assert g["basis_days"] == 1
+    assert g["agile_avg_daily_pence"] > 100
+    assert g["agile_monthly_pence"] == pytest.approx(
+        g["agile_avg_daily_pence"] * 30, abs=0.2
+    )
+    assert g["cosy_avg_daily_pence"] is not None and g["cosy_avg_daily_pence"] > 0

@@ -590,3 +590,57 @@ export function calcCostAnalysisMetrics(cells: HeatmapCell[]): CostAnalysisMetri
     dailyShiftSavingPence,
   }
 }
+
+export interface CheapestBlock {
+  hours: number
+  valid_from: string
+  valid_to: string
+  avgPrice: number
+}
+
+/**
+ * Finds the cheapest contiguous upcoming windows of each requested duration
+ * (e.g. 1h, 2h, 3h) for planning appliances like dishwashers or washing machines.
+ * Considers half-hourly slots whose end is still in the future (or starts ≥ now).
+ */
+export function cheapestUpcomingBlocks(
+  slots: PriceSlot[],
+  nowMs: number,
+  blockHoursList: number[] = [1, 2, 3],
+): CheapestBlock[] {
+  const upcoming = [...slots]
+    .filter(s => ms(s.valid_to) > nowMs)
+    .sort((a, b) => ms(a.valid_from) - ms(b.valid_from))
+
+  const results: CheapestBlock[] = []
+  for (const hours of blockHoursList) {
+    const needed = Math.max(1, Math.round(hours * 2))
+    if (upcoming.length < needed) continue
+
+    let best: CheapestBlock | null = null
+    for (let i = 0; i <= upcoming.length - needed; i++) {
+      // Ensure all slots in the window are strictly contiguous
+      let contiguous = true
+      let sum = upcoming[i].value_inc_vat
+      for (let j = 1; j < needed; j++) {
+        if (ms(upcoming[i + j].valid_from) !== ms(upcoming[i + j - 1].valid_to)) {
+          contiguous = false
+          break
+        }
+        sum += upcoming[i + j].value_inc_vat
+      }
+      if (!contiguous) continue
+      const avgPrice = sum / needed
+      if (!best || avgPrice < best.avgPrice) {
+        best = {
+          hours,
+          valid_from: upcoming[i].valid_from,
+          valid_to: upcoming[i + needed - 1].valid_to,
+          avgPrice,
+        }
+      }
+    }
+    if (best) results.push(best)
+  }
+  return results
+}

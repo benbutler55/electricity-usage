@@ -10,6 +10,7 @@ import {
   peakDemandKw,
   assessOutputPower,
   calcCostAnalysisMetrics,
+  cheapestUpcomingBlocks,
   PEAK_POWER_SAFETY_FACTOR,
 } from './agileZones'
 import { penceToPounds, londonDayBoundsMs, londonHourAndDow } from './formatters'
@@ -302,5 +303,18 @@ describe('assessOutputPower', () => {
     expect(v.sufficient).toBe(false)
     expect(v.message).toMatch(/3.68 kW/)
     expect(v.requiredKw).toBeCloseTo(5.0 * PEAK_POWER_SAFETY_FACTOR)
+  })
+})
+
+describe('cheapestUpcomingBlocks', () => {
+  it('finds the cheapest contiguous 1h and 2h upcoming blocks', () => {
+    const day = fullDay('2026-05-30', h => (h === 3 ? 2 : h === 4 ? 4 : 20))
+    const nowMs = new Date('2026-05-30T01:00:00+01:00').getTime()
+    const blocks = cheapestUpcomingBlocks(day, nowMs, [1, 2])
+    expect(blocks).toHaveLength(2)
+    expect(blocks[0].hours).toBe(1)
+    expect(blocks[0].avgPrice).toBeCloseTo(2)
+    expect(blocks[1].hours).toBe(2)
+    expect(blocks[1].avgPrice).toBeCloseTo(3)
   })
 })
